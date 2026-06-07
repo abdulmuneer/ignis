@@ -1,0 +1,371 @@
+# Ignis
+
+A Mojo-native agent harness that shares one runtime with MAX.
+
+Ignis runs the language model **in the same process** as the Mojo agent control
+plane. There is no `curl`, no out-of-process `max serve`, and no REST hop for
+inference: Mojo embeds CPython via `std.python` and drives MAX's in-process
+pipeline through that embedded interpreter. This is the ds4-style "harness and
+LLM in one runtime" idea, brought as close to Mojo/MAX as today's toolchain
+allows — with one honest caveat about what "shared runtime" means, just below.
+
+The thesis: agentic inference needs a single runtime object that spans
+conversation text, tool-call bytes, KV/prefix identity, event logs, and policy —
+not a stateless model server behind a REST hop. Mojo is a credible language for
+that control plane; MAX is the model-execution substrate underneath it. Ignis is
+not a line-by-line port of [`antirez/ds4`](https://github.com/antirez/ds4); the
+translation is architectural.
+
+The default model is `Qwen/Qwen3-8B`, loaded and graph-compiled in-process. A
+deterministic fixture backend runs the same harness with no model for fast CI.
+
+## What It Does
+
+- Runs the model **in-process** through MAX's `PIPELINE_REGISTRY` pipeline
+  (`max_engine.py`), driven from compiled Mojo (`ignis.mojo`).
+- Reports **real** KV-cache reuse from MAX's `num_cached_tokens` per turn — not a
+  fabricated estimate. Prefix caching is enabled, so multi-turn prefills are
+  genuinely reused.
+- Lets the **model choose tools** (function schemas in the request; no harness
+  keyword pre-decision, no `tool_choice` pinning), keeps the model's **exact
+  emitted `<tool_call>` bytes** for replay, and parses them with the **EmberJSON**
+  library via a typed `ToolCodec`.
+- Owns the timeline as a typed `List[SessionEntry]`, with append-only JSONL-style
+  events, non-destructive compaction, and per-turn telemetry.
+- **Resumes a conversation across process death** with the model's KV warm: it
+  persists the timeline and restores it so the re-rendered prefix matches MAX's
+  on-disk KV (`session-save` / `session-resume`). MAX persists KV by token prefix
+  but has no notion of a session; the harness supplies that binding.
+- Gates the sensitive refund tool behind **exact confirmation bound to the order
+  id** (a stray "yes" cannot approve a different action).
+- Is generic over the backend via an `Engine` trait: `MaxBackend` (real, in
+  process) and `FixtureBackend` (deterministic, model-free) are interchangeable.
+
+## Runtime Shape
+
+```mermaid
+flowchart LR
+    User["User turn"] --> Harness["Ignis (Mojo)"]
+    Harness --> Timeline["List[SessionEntry]<br/>prompt-visible render"]
+    Harness -->|std.python| Engine["MaxBackend → max_engine.py"]
+    Engine -->|in-process| MAX["MAX pipeline<br/>Qwen/Qwen3-8B + KV prefix cache"]
+    MAX --> Engine
+    Engine --> Codec["EmberJSON ToolCodec<br/>exact bytes + typed ToolCall"]
+    Codec --> Policy["Exact-confirmation policy"]
+    Policy --> Tools["Tool executor"]
+    Tools --> Harness
+    Harness --> Log["Append-only events + real cache metrics"]
+```
+
+A tool turn is two in-process model calls: (1) with tool schemas → the model's
+tool call; (2) with the tool result → the customer-facing sentence. Prefix
+caching makes the shared context cheap across both — both calls are in-process,
+so the two-call shape is a turn property, not a transport limitation.
+
+### What "shared runtime" means here
+
+The model runs in the **same OS process** as the harness — that part is real, and
+it's the point: no REST hop, no separate `max serve`, and the harness reads MAX's
+real `num_cached_tokens` from the in-process runtime. But "shared runtime" today
+is **in-process, not pure Mojo**. Ignis embeds a CPython interpreter
+(`std.python`) and drives MAX's **Python** pipeline (`max.pipelines`); the real
+path is `Mojo → embedded CPython → MAX's Python API → native kernels`, and even
+the tokenizer and chat template are a HuggingFace `transformers` object on the
+Python side.
+
+This is not a gap waiting to be filled. MAX **deprecated** its Mojo-language
+inference and graph APIs in favor of Python (as of 26.x the eager Tensor/Module
+API is Modular's primary model-development surface) and keeps Mojo for
+**GPU-kernel and custom-op authoring** — so driving MAX's Python pipeline from
+embedded CPython is the *supported* high-level path, not a second-best one. A
+CPython-free path is not a pending feature; it would mean reimplementing
+tokenization, graph construction, sampling, and KV management on MAX's
+lower-level Mojo kernel APIs — against Modular's Python-first direction. The
+Mojo-native frontier that *is* open runs the other way: compiling agent decisions
+into the MAX graph as **Mojo custom ops** (see *Boundaries & open questions*
+below).
+
+## Architecture
+
+Mojo owns the session timeline, prompt rendering, tool parsing, policy,
+execution, replay, and telemetry; MAX owns model execution, the KV prefix cache,
+and generated language.
+
+**Engine trait.** The harness is generic over one backend abstraction, so the
+real model and the deterministic test double run identical control-plane logic
+(`process_turn[E: Engine]`):
+
+```mojo
+trait Engine:
+    def generate(
+        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+    ) raises -> EngineResult: ...
+```
+
+- `MaxBackend` holds the in-process Python engine (`PythonObject`) and calls
+  `max_engine.generate_raw`, parsing the result with EmberJSON.
+- `FixtureBackend` returns deterministic canned output (explicitly a test double,
+  not a claim to be the model) so `make test` is model-free.
+
+**Data model.** The timeline is a real `List[SessionEntry]` (a struct — not
+parallel String columns). Core types: `IgnisCore` (session state), `SessionEntry`
+(`id`, `parent_id`, `kind`, `role`, `content`, `prompt_visible`, `replay_bytes`),
+`EngineResult` (`text` + real `prompt_tokens` / `cached_tokens` /
+`generated_tokens`), and a typed, EmberJSON-backed `ToolCall`.
+
+**Tool contract.** The model emits a Qwen/Hermes tool call inside its text:
+
+```xml
+<tool_call>
+{"name": "issue_refund_quote", "arguments": {"order_id": "ORD-1001", "reason": "..."}}
+</tool_call>
+```
+
+The harness keeps the model's **exact emitted bytes** (`ToolCall.raw`,
+`replay_log`) and parses the inner JSON with **EmberJSON** via `HermesToolCodec`
+— a real parser, not substring scanning. Unterminated or unparseable tool calls
+are surfaced as errors and never executed.
+
+**Policy contract.** `issue_refund_quote` is sensitive (it moves money).
+Approval is **bound to the exact pending order id**: the model proposing the tool
+emits `tool.approval_requested` + `policy.denied` (no execution); only an
+explicit, negation-guarded confirmation whose `order_id` matches the pending one
+yields `policy.approved` and execution. A bare "yes" (e.g. inside "yesterday")
+cannot approve, and confirming one order cannot approve another.
+
+**Event contract.** Append-only, JSONL-style records. Families:
+
+- `session.*` — creation, entries appended, compaction, resume.
+- `turn.*` — turn boundaries.
+- `model.cache_report` — real `prompt_tokens` / `cached_tokens` /
+  `generated_tokens`, `source=max_num_cached_tokens` (nothing fabricated).
+- `tool.*` — proposed, validated, approval_requested, finished, parse_error.
+- `policy.*` — denied, approved, confirmation_received.
+- `telemetry.snapshot` — per-turn counters (cache-hit turns, replay records).
+
+## Requirements
+
+- Mojo 1.0 beta + MAX (the Modular toolchain). The `mojo` on your PATH must be
+  this toolchain; a stale `mojo` will not compile the source. Override with
+  `make build MOJO=/path/to/.venv/bin/mojo` if needed.
+- The [EmberJSON](https://github.com/bgreni/EmberJSON) library — fetched by
+  `make deps`.
+- Model weights for `Qwen/Qwen3-8B` (downloaded by MAX/Hugging Face on first run).
+
+## Dependencies (pinned)
+
+Dependencies are declared and pinned the Mojo-native way, with
+[pixi](https://pixi.sh): [`pixi.toml`](pixi.toml) is the manifest (like
+`requirements.txt`) and [`pixi.lock`](pixi.lock) pins exact builds. It pins
+`max` (which bundles the Mojo compiler and the in-process pipeline) to the verified
+`26.4.0.dev2026052406` from Modular's channel; EmberJSON is built from the
+`third_party/` source (see below), not a managed conda package.
+
+```bash
+pixi install        # reproduce the exact toolchain + EmberJSON from pixi.lock
+pixi run test       # build + ToolCodec self-tests + behavioral eval (no model)
+pixi run retail-live
+```
+
+Both pixi and the Makefile build EmberJSON from the `third_party/` source via
+`-I third_party/EmberJSON` (the modular-community `.mojopkg` is rejected by the
+1.0-beta compiler). `pixi install && pixi run test` is verified (eval 8/8).
+
+If you are not using pixi (e.g. a uv/pip MAX venv), the `Makefile` is a fallback:
+`make deps` git-clones EmberJSON into `third_party/` and passes it via `-I`, and
+you point `MOJO` at your toolchain.
+
+## Commands
+
+```bash
+make deps            # fetch EmberJSON into third_party/ (or: pixi install)
+make build           # compile ./ignis (build-and-run, NOT `mojo run`)
+make test            # ToolCodec self-tests + behavioral eval (no model)
+make eval            # deterministic behavioral eval suite (no model)
+make retail-fixture  # retail scenario, FixtureBackend (no model)
+make retail-live     # real in-process Qwen/Qwen3-8B retail scenario
+make coding-fixture  # coding scenario, FixtureBackend (no model)
+make coding-live     # real in-process Qwen/Qwen3-8B coding scenario
+make json-test       # EmberJSON ToolCodec self-tests
+make backend-demo    # standalone in-process backend (real model)
+make gate-op-demo    # refund gate as a Mojo custom op compiled into a MAX graph
+./ignis session-save <dir>     # hold a conversation; persist timeline + KV (GPU)
+./ignis session-resume <dir>   # resume that conversation in a fresh process, KV warm (GPU)
+```
+
+## Quick Start
+
+Deterministic, no model (fast CI — uses `FixtureBackend`):
+
+```bash
+make deps        # or: pixi install
+make test
+```
+
+`make test` builds `ignis`, runs the EmberJSON `ToolCodec` self-tests, and runs
+the deterministic behavioral eval, asserting the runtime invariants
+(approval-gated refund, real cache report, non-destructive compaction).
+
+Real in-process inference (loads Qwen3-8B in this process; slow on CPU):
+
+```bash
+# run with the MAX venv active so the embedded interpreter resolves `max`
+make retail-live
+```
+
+Both write an append-only event log (default `events.log`).
+
+## Build & implementation notes
+
+Ignis is a **build-and-run** binary, not a `mojo run` target. Under JIT
+(`mojo run`) the Mojo runtime creates a Modular `M::Context` whose options
+conflict with the one MAX's engine wants, and model init crashes. `mojo build`
+→ run the binary works; the `Makefile` always builds first.
+
+Hard-won specifics for anyone building on this toolchain (Mojo 1.0 beta +
+MAX 26.4 dev):
+
+- **Drive MAX in-process via `PIPELINE_REGISTRY` + `generate_async`**, not the
+  high-level `max.entrypoints.llm.LLM`. The latter spawns a model-worker
+  subprocess (`multiprocessing` "spawn") that has no re-runnable `__main__`
+  inside Mojo's embedded interpreter and fails to bootstrap.
+- **`num_cached_tokens` is page-granular.** KV reuse is reported in multiples of
+  the KV-cache page size (128 here), so `cached_tokens` is a floor-to-page of the
+  shared prefix and is always `<= prompt_tokens` — report it as-is, don't round
+  up to imply more reuse.
+- **EmberJSON on this dev build:** `parse` and value access work, but the
+  `to_string`/serializer does **not** compile — keep the original parsed
+  substring and re-`parse` it rather than re-serializing. `Object`/`Value` are
+  not `ImplicitlyCopyable` (borrow with `ref`), and `.string()`/`.int()` return
+  library types (coerce with `String(...)` / `Int(...)`).
+- **Mojo 1.0 beta:** `fn` is removed — `def` is the only function keyword (traits,
+  generics `def f[T: Trait]`, and compile-time params still work). Python interop
+  is `from std.python import ...`. `List` is not implicitly copyable (`.copy()`,
+  or transfer with `^`).
+- **Internal-API dependency surface.** Ignis pins to MAX *internal* Python modules
+  (`max.pipelines.lib.*`, `max.pipelines.modeling.*`) to use the inline
+  `PIPELINE_REGISTRY` path and dodge `max.entrypoints.llm.LLM`'s worker subprocess
+  (above). Those internal paths churn faster than the public `LLM`/REST surface, so
+  they are deliberately confined to one file (`max_engine.py`) — a MAX bump breaks
+  in exactly one place — and the toolchain is hard-pinned via `pixi.lock`.
+
+## The Retail Example
+
+1. Customer asks for order status → the model calls `get_order_status` → Ignis
+   executes it and the model writes the status reply.
+2. Customer asks for a refund → the model calls `issue_refund_quote` → Ignis
+   **denies** until exact confirmation.
+3. A negative-control turn containing "yesterday" must **not** approve.
+4. Customer confirms → Ignis approves (order id matched) and executes the quote.
+
+See [examples/retail_recovery/README.md](examples/retail_recovery/README.md). A
+second example, [examples/coding_agent/README.md](examples/coding_agent/README.md),
+runs a live in-process coding task (implement a function until real tests pass). A
+third, [examples/graph_policy_gate/README.md](examples/graph_policy_gate/README.md),
+compiles the refund gate into the MAX graph as a Mojo custom op and enforces it
+inside a live in-process Qwen3 via `SamplingParams.logits_processors` — the
+Mojo-native frontier, built and verified. A fourth,
+[examples/grammar_policy_gate/README.md](examples/grammar_policy_gate/README.md),
+makes that enforcement *airtight* by driving MAX's own llguidance grammar from the
+policy (GPU-only). Three more paste-in extension sketches (banking policy, RAG
+search tool, remote backend) live alongside them.
+
+## Layout
+
+```text
+ignis.mojo          in-process harness (timeline, Engine trait, policy, CLI)
+max_engine.py       in-process MAX inference core (PIPELINE_REGISTRY + generate_async)
+ignis_json.mojo     typed ToolCall + ToolCodec trait, backed by EmberJSON
+max_backend.mojo    standalone in-process backend (real model)
+docs/extensions.md  how to add tools, policies, backends, and custom ops
+examples/           retail_recovery, coding_agent (live in-process),
+                    graph_policy_gate (policy as a Mojo custom op + live logit enforcement),
+                    grammar_policy_gate (airtight policy via MAX's llguidance grammar, GPU)
+```
+
+## Extending
+
+See [docs/extensions.md](docs/extensions.md) for how to add a tool, a policy
+gate, or an `Engine` backend while preserving the typed `ToolCall`, the policy
+gate, and the append-only event log.
+
+## Limitations
+
+- **Durable session resume (B1) — a real feature, validated on H100.** Not just the
+  KV *primitive* (`scripts/verify_kv_warmstart.py` re-sends one prompt twice and
+  hits disk on run 2), but a conversation **resumed across process death**:
+  `./ignis session-save <dir>` holds a conversation and persists the timeline; a
+  separate `./ignis session-resume <dir>` restores it and continues, with the
+  restored prefix served from the on-disk KV — `SESSION_RESUME_OK
+  kv_warmstart_tokens=1152` (9 KV pages, 127 MB on disk, a fresh process, no
+  replay). The harness half (timeline persist + byte-identical re-render) has
+  model-free CI (`sc_session_resume_roundtrip`, eval 9/9). Use the **regular**
+  tiered connector + `max_engine.py`'s post-generation flush — `use_debug_tiered_mode`
+  selects a connector whose disk tier lacks `wait_for_writes`, so the flush no-ops
+  and nothing is written. **GPU-gated**; on CPU Ignis logs and falls back to the
+  in-process prefix cache. See `docs/gpu-validation.md` §2 for the `TieredConnector`
+  workarounds.
+
+## Boundaries & open questions
+
+- "Shared runtime" is in-process (same OS process) but **not pure Mojo**, and that
+  is not a temporary gap. MAX **deprecated** its Mojo-language inference and graph
+  APIs in favor of Python (as of 26.x the eager Tensor/Module API is Modular's
+  primary model-development surface) and keeps Mojo for kernels/custom ops, so
+  Ignis drives MAX's Python pipeline through embedded CPython (`Mojo → CPython →
+  MAX Python API → native kernels`). A CPython-free path would mean reimplementing
+  tokenization, graph construction, sampling, and KV management on MAX's
+  lower-level Mojo kernel APIs (there is no Mojo HF tokenizer) — against Modular's
+  Python-first direction, not a feature to wait for.
+- **Earning the in-process architecture.** Much of what Ignis does today —
+  prefix-cache reuse, model-chosen tools, two-call tool turns, even reading
+  `num_cached_tokens` (which `max serve` also reports as OpenAI
+  `usage.prompt_tokens_details.cached_tokens`) — is reachable over a REST
+  `max serve` endpoint too. The properties that *require* one process are the open
+  ones: durable session resume, a boundary-free data path (no per-turn JSON
+  re-serialize + re-tokenize), and logit/token-level control. Ignis now delivers
+  durable session resume (B1, below) — a conversation continued in a fresh process
+  with the model's KV warm, which a stateless REST server cannot offer;
+  **logit-level control** — the refund gate
+  enforced inside live generation via `SamplingParams.logits_processors`
+  ([`examples/graph_policy_gate`](examples/graph_policy_gate/README.md), verified
+  with a real in-process Qwen3); and shrinks the boundary in the engine — one
+  render+tokenize per call (the prompt is pre-tokenized once and reused, and the
+  count is now tools-aware) plus token-level early-stop on `</tool_call>`. Still
+  open: the Mojo↔Python JSON marshaling itself, and fusing custom ops into MAX's
+  own sampler subgraph.
+- **Mojo custom ops in the inference hot path — built and verified.** Compiling an
+  agent decision into the MAX graph as a Mojo custom op (`@compiler.register` /
+  `ops.custom` / `custom_extensions`) is Mojo doing work in the inference hot path,
+  in-process, that no REST client can do. Ignis now does this for the refund gate
+  in [`examples/graph_policy_gate`](examples/graph_policy_gate/README.md): a
+  `gated_logits` custom op (authored in **`def`, not `fn`** — `fn` is removed and
+  `def` carries its strict semantics) compiles into a MAX graph and enforces the
+  policy as a graph node (`make gate-op-demo`, 4/4), and — via MAX's
+  `SamplingParams.logits_processors` seam — runs on a **live in-process Qwen3's
+  logits at every decode step**, making the refund tool name unformable until the
+  gate opens (`verify_live_gate.py` → `LIVE_GATE_OK`). The kernel is authored in
+  `def` (not `fn`), and its imports resolve from `extensibility` + `std.gpu.host` +
+  `std.utils.index`. Honest caveat: the live enforcement is naive token-id
+  suppression, not airtight grammar-constrained decoding; the host's exact-name
+  validator + order-id gate stay authoritative. Still open: fusing the op as a node
+  **inside** MAX's own sampler subgraph (no per-step Python callback).
+- **Durable session resume (B1) — the one capability MAX does not already give you.**
+  MAX's `tiered` connector persists KV blocks to disk keyed by token-prefix hash, but
+  MAX has no notion of a conversation: it won't store your history and doesn't know a
+  new process is "the same session." Ignis supplies that binding.
+  `IgnisCore.save_session(dir)` persists the timeline (`session.json` +
+  `timeline.jsonl`); `resume_session(dir, model)` restores it so `render_messages()`
+  reproduces the **byte-identical** token prefix the on-disk KV was keyed on; the same
+  dir is the `kv_offload_dir`, so a fresh process warm-starts. `./ignis session-save`
+  then a separate `./ignis session-resume` → `SESSION_RESUME_OK
+  kv_warmstart_tokens=1152` (the restored conversation's prefill served from disk; the
+  model continues, no replay). The byte-identical-render invariant — the load-bearing
+  guarantee — has model-free CI (`sc_session_resume_roundtrip`). **GPU-gated**; on CPU
+  Ignis falls back to the in-process prefix cache. Uses the regular `TieredConnector` +
+  the post-generation flush (see `docs/gpu-validation.md` §2); `use_debug_tiered_mode`
+  silently writes nothing (its disk tier has no `wait_for_writes`).
+- The retail tools and results are illustrative; the harness layer (timeline,
+  policy, replay, metrics) is the substance.
+- Confirmation intent is a coarse keyword signal; the real safety is the
+  order-id-bound approval. A model/classifier confirmation is future work.

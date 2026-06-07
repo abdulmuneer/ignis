@@ -1,0 +1,34 @@
+[workspace]
+name = "ignis"
+version = "0.1.0"
+description = "A Mojo-native agent harness that shares one runtime with MAX"
+authors = ["Abdul Muneer"]
+license = "Apache-2.0"
+channels = [
+    "https://conda.modular.com/max-nightly",
+    "https://repo.prefix.dev/modular-community",
+    "conda-forge",
+]
+platforms = ["osx-arm64"]
+
+[dependencies]
+# `max` bundles the Mojo compiler and the in-process MAX pipeline (max.pipelines).
+# PIN the execution-verified May-24 build: newer nightlies (e.g. dev2026060206)
+# introduced a Mojo change that breaks the EmberJSON source (schema.mojo), so this
+# is an exact pin, not a floor.
+max = "==26.4.0.dev2026052406"
+# EmberJSON is intentionally NOT a managed conda dependency: the modular-community
+# package ships a .mojopkg precompiled for an incompatible toolchain (the 1.0-beta
+# compiler rejects it as "newer") and it shadows any source on the include path. We
+# build EmberJSON from source instead — see the `deps` task and `-I third_party`.
+
+[tasks]
+# EmberJSON is built from source (see [dependencies]); clone it if absent. Verified
+# commit: bgreni/EmberJSON@3b6e012 (compiles with the pinned May-24 mojo compiler).
+deps = "test -d third_party/EmberJSON/emberjson || git clone --depth 1 https://github.com/bgreni/EmberJSON third_party/EmberJSON"
+build = { cmd = "mojo build -I third_party/EmberJSON -I . ignis.mojo -o ignis", depends-on = ["deps"] }
+json-test = { cmd = "mojo build -I third_party/EmberJSON -I . ignis_json.mojo -o /tmp/ignis-json && /tmp/ignis-json", depends-on = ["deps"] }
+eval = { cmd = "./ignis eval", depends-on = ["build"] }
+test = { cmd = "./ignis eval", depends-on = ["build", "json-test"] }
+retail-live = { cmd = "./ignis retail-live events.log", depends-on = ["build"] }
+coding-live = { cmd = "./ignis coding-live events.log", depends-on = ["build"] }

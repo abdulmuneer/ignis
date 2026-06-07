@@ -1,0 +1,82 @@
+# Ignis Makefile — in-process Mojo + MAX agent harness.
+#
+# Requires the Mojo 1.0 beta + MAX toolchain (e.g. a Modular venv). The default
+# `mojo` on PATH MUST be that toolchain; a stale mojo will not compile this
+# source. Override if needed:  make test MOJO=/path/to/.venv/bin/mojo
+#
+# JSON parsing uses the EmberJSON library; `make deps` fetches it.
+
+MOJO ?= mojo
+BIN ?= ignis
+EVENT_LOG ?= events.log
+LIVE_MODEL ?= Qwen/Qwen3-8B
+
+# EmberJSON (https://github.com/bgreni/EmberJSON) import path.
+EMBERJSON_DIR ?= third_party/EmberJSON
+EMBERJSON_REPO ?= https://github.com/bgreni/EmberJSON
+INCLUDES = -I $(EMBERJSON_DIR) -I .
+
+.PHONY: deps build json-test eval test retail-fixture retail-live coding-fixture coding-live backend-demo gate-op-demo clean help
+
+deps:
+	@if [ ! -d "$(EMBERJSON_DIR)/emberjson" ]; then \
+		echo "fetching EmberJSON -> $(EMBERJSON_DIR)"; \
+		git clone --depth 1 $(EMBERJSON_REPO) $(EMBERJSON_DIR); \
+	else echo "EmberJSON present at $(EMBERJSON_DIR)"; fi
+
+# NOTE: build-and-run, NOT `mojo run` — JIT crashes on a Modular M::Context
+# options conflict when MAX initialises (see the Build note in README.md).
+build: deps
+	$(MOJO) build $(INCLUDES) ignis.mojo -o $(BIN)
+
+json-test: deps
+	$(MOJO) build $(INCLUDES) ignis_json.mojo -o /tmp/ignis-json && /tmp/ignis-json
+
+# Deterministic behavioral eval suite (no model): policy gating, order-id
+# binding, negative controls, malformed-call handling, and the coding task.
+eval: build
+	./$(BIN) eval
+
+# Full deterministic CI check: ToolCodec self-tests + behavioral eval (no model).
+test: build json-test eval
+
+retail-fixture: build
+	./$(BIN) retail-fixture $(EVENT_LOG)
+
+# Real in-process Qwen3-8B (loads the model in THIS process; slow on CPU).
+# Run with the MAX venv active so the embedded interpreter resolves `max`.
+retail-live: build
+	./$(BIN) retail-live $(EVENT_LOG)
+
+coding-fixture: build
+	./$(BIN) coding-fixture $(EVENT_LOG)
+
+coding-live: build
+	./$(BIN) coding-live $(EVENT_LOG)
+
+# Standalone in-process backend spike (also real Qwen3-8B).
+backend-demo: deps
+	$(MOJO) build $(INCLUDES) max_backend.mojo -o /tmp/ignis-backend && /tmp/ignis-backend
+
+# Custom-op spike: compile the refund policy's ENFORCEMENT (logit masking) into a
+# MAX graph as a Mojo custom op (examples/graph_policy_gate/kernels/gated_logits.mojo)
+# and enforce it in-graph across the 4 retail confirmation turns. Standalone (not
+# part of ./ignis). Needs the MAX venv active so the embedded interpreter resolves
+# max.graph/max.engine (4/4 scenarios pass on the verified dev2026052406 toolchain).
+gate-op-demo: deps
+	$(MOJO) build $(INCLUDES) examples/graph_policy_gate/policy_gate_demo.mojo -o /tmp/ignis-gate-demo && /tmp/ignis-gate-demo
+
+clean:
+	rm -f $(BIN) /tmp/ignis-json /tmp/ignis-backend /tmp/ignis-gate-demo *.log
+
+help:
+	@echo "make deps           fetch EmberJSON into $(EMBERJSON_DIR)"
+	@echo "make build          compile ignis (-> ./$(BIN))"
+	@echo "make test           ToolCodec self-tests + behavioral eval (no model)"
+	@echo "make eval           deterministic behavioral eval suite (no model)"
+	@echo "make retail-live    real in-process Qwen3-8B retail scenario"
+	@echo "make coding-live    real in-process Qwen3-8B coding scenario"
+	@echo "make retail-fixture / coding-fixture   deterministic scenarios (no model)"
+	@echo "make gate-op-demo   refund gate as a Mojo custom op in a MAX graph (needs MAX venv)"
+	@echo "GPU-only (see examples/grammar_policy_gate, docs/gpu-validation.md):"
+	@echo "  ./ignis session-save <dir> / session-resume <dir>   durable conversation resume"
