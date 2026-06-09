@@ -28,7 +28,9 @@ max = "==26.4.0.dev2026052406"
 deps = "test -d third_party/EmberJSON/emberjson || git clone --depth 1 https://github.com/bgreni/EmberJSON third_party/EmberJSON"
 build = { cmd = "mojo build -I third_party/EmberJSON -I . ignis.mojo -o ignis", depends-on = ["deps"] }
 json-test = { cmd = "mojo build -I third_party/EmberJSON -I . ignis_json.mojo -o /tmp/ignis-json && /tmp/ignis-json", depends-on = ["deps"] }
+vec-test = { cmd = "mojo build -I third_party/EmberJSON -I . ignis_vec.mojo -o /tmp/ignis-vec && /tmp/ignis-vec", depends-on = ["deps"] }
 eval = { cmd = "./ignis eval", depends-on = ["build"] }
-test = { cmd = "./ignis eval", depends-on = ["build", "json-test"] }
+test = { cmd = "./ignis eval", depends-on = ["build", "json-test", "vec-test"] }
 retail-live = { cmd = "./ignis retail-live events.log", depends-on = ["build"] }
 coding-live = { cmd = "./ignis coding-live events.log", depends-on = ["build"] }
+rag-live = { cmd = "./ignis rag-live events.log", depends-on = ["build"] }

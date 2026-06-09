@@ -35,6 +35,8 @@ from max.pipelines import PIPELINE_REGISTRY, MAXModelConfig, PipelineConfig
 from max.pipelines.lib.model_manifest import ModelManifest
 from max.pipelines.modeling.kv_cache_config import KVCacheConfig, KVConnectorConfig
 from max.pipelines.modeling.types import (
+    EmbeddingsGenerationInputs,
+    PipelineTask,
     RequestID,
     SamplingParams,
     TextContentPart,
@@ -276,6 +278,84 @@ class MaxEngine:
             )
         )
         return json.dumps(result, separators=(",", ":"))
+
+
+class EmbedEngine:
+    """An in-process MAX embeddings pipeline (same seam pattern as MaxEngine).
+
+    Same PIPELINE_REGISTRY.retrieve() path as text generation, with
+    task=EMBEDDINGS_GENERATION — so the embedder shares the OS process with the
+    LLM and the Mojo control plane (verified: no context conflict between the two
+    pipelines in one process). The harness owns the vector index in Mojo; this
+    class only turns text into vectors.
+    """
+
+    def __init__(
+        self,
+        model_path: str = "sentence-transformers/all-mpnet-base-v2",
+        max_length: int = 512,
+        quantization_encoding: str = "float32",
+        device: str = "cpu",
+    ) -> None:
+        device_spec = DeviceSpec.cpu() if device == "cpu" else DeviceSpec.accelerator()
+        model_config = MAXModelConfig(
+            model_path=model_path,
+            quantization_encoding=quantization_encoding,
+            device_specs=[device_spec],
+            max_length=max_length,
+            # Encoder-only embedding archs (MPNet) require prefix caching off;
+            # passing it explicitly avoids the override warning at load.
+            kv_cache=KVCacheConfig(enable_prefix_caching=False),
+        )
+        config = PipelineConfig(models=ModelManifest({"main": model_config}))
+        self.tokenizer, self.pipeline = PIPELINE_REGISTRY.retrieve(
+            config, task=PipelineTask.EMBEDDINGS_GENERATION
+        )
+        self.model_path = model_path
+
+    async def _embed_async(self, texts: list[str]):
+        batch = {}
+        for text in texts:
+            request = TextGenerationRequest(
+                request_id=RequestID(), prompt=text, model_name="embed"
+            )
+            batch[request.request_id] = await self.tokenizer.new_context(request)
+        outputs = self.pipeline.execute(EmbeddingsGenerationInputs(batches=[batch]))
+        return [outputs[request_id].embeddings for request_id in batch]
+
+    def embed_raw(self, texts_json: str) -> str:
+        """String-in/string-out boundary for the Mojo control plane.
+
+        texts_json: JSON array of strings.
+        Returns compact JSON: {"dim", "count", "vectors": [[...], ...]}.
+        Vectors are L2-normalized here (MAX's pooled embeddings are NOT unit
+        vectors), so the Mojo side's SIMD dot product is cosine similarity.
+        """
+        import numpy as np
+
+        texts = json.loads(texts_json)
+        vectors = asyncio.run(self._embed_async(list(texts)))
+        matrix = np.stack(vectors).astype("float32")
+        norms = np.linalg.norm(matrix, axis=-1, keepdims=True)
+        matrix = matrix / np.maximum(norms, 1e-12)
+        return json.dumps(
+            {
+                "dim": int(matrix.shape[1]),
+                "count": int(matrix.shape[0]),
+                "vectors": [[round(float(x), 6) for x in row] for row in matrix],
+            },
+            separators=(",", ":"),
+        )
+
+
+def load_embedder(
+    model_path: str = "sentence-transformers/all-mpnet-base-v2",
+    max_length: int = 512,
+    quantization_encoding: str = "float32",
+    device: str = "cpu",
+) -> EmbedEngine:
+    """Convenience constructor for the Mojo side."""
+    return EmbedEngine(model_path, max_length, quantization_encoding, device)
 
 
 def load(

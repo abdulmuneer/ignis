@@ -30,6 +30,14 @@ from std.sys import argv
 from std.subprocess import run
 from emberjson import parse
 from ignis_json import ToolCall, HermesToolCodec, decode_tool_call
+from ignis_vec import (
+    Embedder,
+    FixtureEmbedder,
+    ScoredDoc,
+    VectorIndex,
+    format_results,
+    parse_embed_response,
+)
 
 
 # --- JSON construction (parsing is EmberJSON; building is plain + escaped) ----
@@ -787,6 +795,292 @@ def run_coding_live(event_log: String) raises:
     print("session_id", harness.session_id, "entries", len(harness.entries), "events", len(harness.events))
 
 
+# --- RAG agent: in-process embeddings + a Mojo-owned vector index ------------
+#
+# The second model in the shared runtime: max_engine.EmbedEngine runs an
+# embedding pipeline through the SAME in-process seam as the LLM (verified: both
+# pipelines coexist in one process). Division of ownership stays the same — MAX
+# owns model execution (LLM and embedder); Mojo owns the vector index, the SIMD
+# similarity kernel, top-k, and the tool boundary (ignis_vec.mojo).
+
+
+struct MaxEmbedder(Embedder, Copyable, Movable):
+    """Real in-process embedding model, via the embedded Python engine."""
+
+    var py: PythonObject  # max_engine.EmbedEngine
+
+    def __init__(out self, py: PythonObject):
+        self.py = py
+
+    def embed(mut self, text: String) raises -> List[Float32]:
+        var rj = String(self.py.embed_raw('["' + json_escape(text) + '"]'))
+        return parse_embed_response(rj)
+
+
+def rag_corpus_ids() -> List[String]:
+    var v = List[String]()
+    v.append("refund-policy")
+    v.append("kv-cache")
+    v.append("tool-codec")
+    v.append("build")
+    v.append("sessions")
+    return v^
+
+
+def rag_corpus_titles() -> List[String]:
+    var v = List[String]()
+    v.append("Refund approval policy")
+    v.append("KV cache telemetry")
+    v.append("Tool call parsing")
+    v.append("Build and run")
+    v.append("Durable sessions")
+    return v^
+
+
+def rag_corpus_bodies() -> List[String]:
+    var v = List[String]()
+    v.append(
+        "A refund (issue_refund_quote) is denied until the customer gives an explicit"
+        + " confirmation bound to the exact pending order id. A bare yes never approves"
+        + " a refund for a different order."
+    )
+    v.append(
+        "Cache numbers are MAX's real num_cached_tokens: the kv cache is page-granular"
+        + " (128-token pages) and cached tokens never exceed prompt tokens."
+    )
+    v.append(
+        "The model's tool calls are parsed from its exact emitted bytes with EmberJSON"
+        + " via the typed HermesToolCodec; an unterminated tool call is never executed."
+    )
+    v.append(
+        "Ignis is compiled with mojo build and run as a binary; mojo run (JIT) crashes"
+        + " when MAX initializes. The toolchain is the Mojo 1.0 beta."
+    )
+    v.append(
+        "session-save persists the timeline and the on-disk kv blocks so a fresh"
+        + " process resumes the conversation with its prefill served from disk."
+    )
+    return v^
+
+
+def build_rag_index[M: Embedder](mut emb: M) raises -> VectorIndex:
+    """Embed the corpus (in-process) into a Mojo-owned VectorIndex."""
+    var ids = rag_corpus_ids()
+    var titles = rag_corpus_titles()
+    var bodies = rag_corpus_bodies()
+    var first = emb.embed(titles[0] + ". " + bodies[0])
+    var index = VectorIndex(len(first))
+    index.add(ids[0], titles[0], bodies[0], first)
+    for i in range(1, len(ids)):
+        index.add(ids[i], titles[i], bodies[i], emb.embed(titles[i] + ". " + bodies[i]))
+    return index^
+
+
+def rag_tools_json() -> String:
+    return (
+        "["
+        + '{"type":"function","function":{"name":"search_docs",'
+        + '"description":"Search the Ignis documentation. Returns the most relevant passages.",'
+        + '"parameters":{"type":"object","properties":{"query":'
+        + '{"type":"string","description":"What to look up"}},"required":["query"]}}}'
+        + "]"
+    )
+
+
+def process_rag_turn[E: Engine, M: Embedder](
+    mut harness: IgnisCore,
+    mut engine: E,
+    mut emb: M,
+    index: VectorIndex,
+    tools: String,
+    user_text: String,
+) raises -> String:
+    harness.turn_count += 1
+    var turn_id = "turn-" + String(harness.turn_count)
+    harness.add_event("turn.started", "turn_id=" + turn_id)
+    _ = harness.append_entry("user_message", "user", user_text, True, "")
+
+    var r = engine.generate(harness.render_messages(), tools, 192)
+    harness.record_model_stats(r)
+
+    var codec = HermesToolCodec()
+    var call = decode_tool_call(codec, r.text)
+
+    if not call.present:
+        var reply = strip_think(r.text)
+        _ = harness.append_entry("assistant_message", "assistant", reply, True, "")
+        harness.add_event("turn.completed", "turn_id=" + turn_id + " tool=none")
+        harness.emit_telemetry()
+        return reply
+
+    if not call.ok:
+        harness.add_event("tool.parse_error", "turn_id=" + turn_id + " error=" + call.error)
+        harness.add_event("turn.completed", "turn_id=" + turn_id + " status=parse_error")
+        harness.emit_telemetry()
+        return "tool_parse_error: " + call.error
+
+    harness.replay_log.append(call.raw)
+    if call.name != "search_docs":
+        harness.add_event("tool.validation_failed", "name=" + call.name + " error=unknown_tool")
+        harness.emit_telemetry()
+        return "unknown_tool: " + call.name
+
+    var query = call.arg("query")
+    harness.add_event("tool.proposed", "name=search_docs query=" + query)
+    if query == "":
+        harness.add_event("tool.validation_failed", "name=search_docs error=missing_query")
+        harness.emit_telemetry()
+        return "missing_query"
+
+    # The in-process retrieval step: embed the query (MAX), rank in Mojo (SIMD).
+    var hits = index.top_k(emb.embed(query), 2)
+    var detail = String("query=") + query + " hits="
+    for i in range(len(hits)):
+        if i > 0:
+            detail += ","
+        detail += index.ids[hits[i].index] + ":" + String(hits[i].score)
+    harness.add_event("rag.search", detail)
+    var result = format_results(index, hits)
+
+    harness.tool_call_count += 1
+    harness.add_event("tool.finished", "name=search_docs ok=true")
+    _ = harness.append_entry("assistant_message", "assistant", call.raw, True, call.raw)
+    _ = harness.append_entry("tool_result", "tool", result, True, "")
+    var reply = final_answer(harness, engine, result)
+    _ = harness.append_entry("assistant_message", "assistant", reply, True, "")
+    harness.add_event("turn.completed", "turn_id=" + turn_id + " tool=search_docs")
+    harness.emit_telemetry()
+    return reply
+
+
+def run_rag[E: Engine, M: Embedder](
+    mut harness: IgnisCore, mut engine: E, mut emb: M, index: VectorIndex
+) raises:
+    var tools = rag_tools_json()
+    _ = harness.append_entry(
+        "system", "system",
+        "You are a documentation assistant for Ignis. You cannot answer from memory:"
+        + " for every question, FIRST call the search_docs tool with a short query,"
+        + " then answer using only the search results. /no_think",
+        True, "",
+    )
+    print("turn1:", process_rag_turn(
+        harness, engine, emb, index, tools,
+        "How does Ignis decide whether a refund is approved?"))
+    print("turn2:", process_rag_turn(
+        harness, engine, emb, index, tools,
+        "What do the cache numbers in the event log mean?"))
+    harness.compact("Doc questions answered via in-process semantic search.")
+
+
+struct RagFixtureBackend(Engine, Copyable, Movable):
+    """Deterministic RAG test double: emits search_docs calls with fixed queries.
+
+    Queries are chosen so FixtureEmbedder ranks a known doc first (refund ->
+    refund-policy, cache pages -> kv-cache). Cache numbers are synthetic.
+    """
+
+    var cache: Int
+
+    def __init__(out self):
+        self.cache = 0
+
+    def generate(
+        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+    ) raises -> EngineResult:
+        if tools_json == "":
+            return EngineResult("Acknowledged.", 0, 0, 4)
+        var parsed = parse(messages_json)
+        ref arr = parsed.array()
+        var last_content = String("")
+        if len(arr) > 0:
+            ref last = arr[len(arr) - 1].object()
+            last_content = String(last["content"].string())
+        var c = self.cache
+        self.cache += 128
+        var query = String("cache pages")
+        if "refund" in last_content.lower():
+            query = "refund order approval policy"
+        return EngineResult(
+            '<tool_call>\n{"name":"search_docs","arguments":{"query":"' + query
+            + '"}}\n</tool_call>',
+            200, c, 16,
+        )
+
+
+def assert_rag_invariants(harness: IgnisCore) raises:
+    var saw_search = False
+    var saw_finished = False
+    var saw_cache_report = False
+    for i in range(len(harness.events)):
+        var e = harness.events[i]
+        if "rag.search" in e:
+            saw_search = True
+        if "name=search_docs ok=true" in e:
+            saw_finished = True
+        if "model.cache_report" in e:
+            saw_cache_report = True
+    var hit_refund = False
+    var hit_kv = False
+    for i in range(len(harness.entries)):
+        if harness.entries[i].kind != "tool_result":
+            continue
+        var c = harness.entries[i].content
+        # membership in the top-k result is the shared (fixture+live) invariant;
+        # exact top-1 ranking is pinned model-free in sc_rag_fixture_ranking
+        if "[refund-policy]" in c:
+            hit_refund = True
+        if "[kv-cache]" in c:
+            hit_kv = True
+    if not (saw_search and saw_finished and saw_cache_report and hit_refund and hit_kv):
+        raise Error("rag invariants failed")
+    print("rag invariants: search executed, expected docs retrieved — OK")
+
+
+def run_rag_fixture(event_log: String) raises:
+    var harness = IgnisCore("ignis-rag-fixture", "2026-06-09T00:00:00+04:00", "fixture")
+    var emb = FixtureEmbedder()
+    var index = build_rag_index(emb)
+    var engine = RagFixtureBackend()
+    run_rag(harness, engine, emb, index)
+    write_event_log(harness, event_log)
+    assert_rag_invariants(harness)
+    print("session_id", harness.session_id, "entries", len(harness.entries), "events", len(harness.events))
+
+
+def run_rag_live(event_log: String) raises:
+    # Two MAX pipelines, one OS process, zero REST: the LLM answers, the embedder
+    # powers search_docs, and the Mojo control plane owns the index between them.
+    var sys = Python.import_module("sys")
+    var os = Python.import_module("os")
+    _ = sys.path.insert(0, os.getcwd())
+    var engine_mod = Python.import_module("max_engine")
+    # 8B by default like the other live scenarios: 0.6B answers from memory on
+    # later turns instead of calling search_docs (verified on H100) — tool
+    # discipline, not retrieval, is what needs the bigger model.
+    var model = String(os.environ.get("IGNIS_RAG_MODEL", "Qwen/Qwen3-8B"))
+    var embed_model = String(
+        os.environ.get("IGNIS_EMBED_MODEL", "sentence-transformers/all-mpnet-base-v2")
+    )
+    var device = String(os.environ.get("IGNIS_DEVICE", "cpu"))
+    var quant = String(os.environ.get("IGNIS_QUANT", "bfloat16"))
+    var harness = IgnisCore("ignis-rag-live", "2026-06-09T00:00:00+04:00", model)
+    print("ignis: loading", model, "(LLM, device=" + device + ") +", embed_model,
+          "(embedder, cpu) in ONE process via MAX ...")
+    var py_engine = engine_mod.load(model, 2048, quant, device, True)
+    var py_embedder = engine_mod.load_embedder(embed_model)
+    print("ignis: both pipelines ready.")
+    var engine = MaxBackend(py_engine)
+    var emb = MaxEmbedder(py_embedder)
+    var index = build_rag_index(emb)
+    print("ignis: corpus embedded in-process;", index.count(), "docs in the Mojo index.")
+    run_rag(harness, engine, emb, index)
+    write_event_log(harness, event_log)
+    assert_rag_invariants(harness)
+    print("session_id", harness.session_id, "entries", len(harness.entries), "events", len(harness.events))
+    print("RAG_LIVE_OK")
+
+
 # --- eval suite: behavioral assertions via a ScriptedBackend -----------------
 #
 # These check what the HARNESS does in response to specific (crafted) model
@@ -981,6 +1275,54 @@ def sc_session_resume_roundtrip() raises -> Bool:
     return same_render and same_count and same_leaf and same_id and hidden_ok
 
 
+def sc_rag_fixture_ranking() raises -> Bool:
+    # Pure retrieval, no engine: the Mojo index + FixtureEmbedder must rank the
+    # expected doc FIRST for each crafted query (top-1, stricter than the shared
+    # fixture/live invariant).
+    var emb = FixtureEmbedder()
+    var index = build_rag_index(emb)
+    var refund_hits = index.top_k(emb.embed("refund order approval policy"), 1)
+    var cache_hits = index.top_k(emb.embed("cache pages"), 1)
+    return (
+        index.ids[refund_hits[0].index] == "refund-policy"
+        and index.ids[cache_hits[0].index] == "kv-cache"
+    )
+
+
+def sc_rag_search_roundtrip() raises -> Bool:
+    # Harness behavior: a search_docs tool call must execute retrieval (rag.search
+    # + tool.finished) and surface the hits to the final answer.
+    var h = new_harness("eval-rag-roundtrip")
+    var e = scripted_engine(
+        '<tool_call>\n{"name":"search_docs","arguments":{"query":"refund order policy"}}\n</tool_call>'
+    )
+    var emb = FixtureEmbedder()
+    var index = build_rag_index(emb)
+    _ = process_rag_turn(h, e, emb, index, rag_tools_json(), "How do refunds work?")
+    var executed = eval_has(h, "rag.search") and eval_has(h, "name=search_docs ok=true")
+    var surfaced = False
+    for i in range(len(h.entries)):
+        if h.entries[i].kind == "tool_result" and ("[refund-policy]" in h.entries[i].content):
+            surfaced = True
+    return executed and surfaced
+
+
+def sc_rag_missing_query_rejected() raises -> Bool:
+    # A search_docs call with no query must fail validation, not search.
+    var h = new_harness("eval-rag-noquery")
+    var e = scripted_engine(
+        '<tool_call>\n{"name":"search_docs","arguments":{}}\n</tool_call>'
+    )
+    var emb = FixtureEmbedder()
+    var index = build_rag_index(emb)
+    _ = process_rag_turn(h, e, emb, index, rag_tools_json(), "anything")
+    return (
+        eval_has(h, "tool.validation_failed")
+        and (not eval_has(h, "rag.search"))
+        and (not eval_has(h, "tool.finished"))
+    )
+
+
 def run_eval() raises -> Int:
     var passed = 0
     var total = 0
@@ -1038,6 +1380,24 @@ def run_eval() raises -> Int:
         passed += 1; print("PASS session_resume_roundtrip (timeline persist + re-render)")
     else:
         print("FAIL session_resume_roundtrip")
+
+    total += 1
+    if sc_rag_fixture_ranking():
+        passed += 1; print("PASS rag_fixture_ranking (Mojo index top-1)")
+    else:
+        print("FAIL rag_fixture_ranking")
+
+    total += 1
+    if sc_rag_search_roundtrip():
+        passed += 1; print("PASS rag_search_roundtrip (search_docs -> retrieval -> answer)")
+    else:
+        print("FAIL rag_search_roundtrip")
+
+    total += 1
+    if sc_rag_missing_query_rejected():
+        passed += 1; print("PASS rag_missing_query_rejected")
+    else:
+        print("FAIL rag_missing_query_rejected")
 
     print("eval score", String(passed) + "/" + String(total))
     return passed * 1000 + total  # encode both; caller checks passed==total
@@ -1134,6 +1494,8 @@ def print_usage():
     print("  retail-live <event-log>      real in-process Qwen3-8B retail scenario")
     print("  coding-fixture <event-log>   deterministic coding scenario (no model)")
     print("  coding-live <event-log>      real in-process Qwen3-8B coding scenario")
+    print("  rag-fixture <event-log>      deterministic RAG doc-search scenario (no model)")
+    print("  rag-live <event-log>         real LLM + embedder, one process (IGNIS_RAG_MODEL)")
     print("  session-save <dir>           hold a conversation; persist timeline + KV to dir (GPU)")
     print("  session-resume <dir>         resume that conversation in a fresh process, KV warm (GPU)")
     print("  eval                         deterministic behavioral eval suite (no model)")
@@ -1169,6 +1531,18 @@ def main() raises:
         if len(args) >= 3:
             path = String(args[2])
         run_coding_live(path)
+        return
+    if command == "rag-fixture":
+        var path = String("events.log")
+        if len(args) >= 3:
+            path = String(args[2])
+        run_rag_fixture(path)
+        return
+    if command == "rag-live":
+        var path = String("events.log")
+        if len(args) >= 3:
+            path = String(args[2])
+        run_rag_live(path)
         return
     if command == "session-save":
         var dir = String("/tmp/ignis-session")

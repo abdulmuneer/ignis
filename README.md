@@ -107,6 +107,14 @@ trait Engine:
 - `FixtureBackend` returns deterministic canned output (explicitly a test double,
   not a claim to be the model) so `make test` is model-free.
 
+**Embedder trait (in-process RAG).** The same pattern covers a *second* MAX
+pipeline in the same process: `MaxEmbedder` reaches `max_engine.EmbedEngine`
+(MAX's `EMBEDDINGS_GENERATION` task through the same `PIPELINE_REGISTRY` seam),
+while Mojo owns the vector index and the SIMD cosine top-k kernel
+(`ignis_vec.mojo`). `FixtureEmbedder` produces deterministic vectors so
+retrieval behavior is CI-testable with no model. `rag-live` runs the LLM and
+the embedding model in one OS process — the `search_docs` tool never leaves it.
+
 **Data model.** The timeline is a real `List[SessionEntry]` (a struct — not
 parallel String columns). Core types: `IgnisCore` (session state), `SessionEntry`
 (`id`, `parent_id`, `kind`, `role`, `content`, `prompt_visible`, `replay_bytes`),
@@ -186,7 +194,10 @@ make retail-fixture  # retail scenario, FixtureBackend (no model)
 make retail-live     # real in-process Qwen/Qwen3-8B retail scenario
 make coding-fixture  # coding scenario, FixtureBackend (no model)
 make coding-live     # real in-process Qwen/Qwen3-8B coding scenario
+make rag-fixture     # RAG doc-search scenario, FixtureEmbedder (no model)
+make rag-live        # real LLM + embedding model in ONE process, Mojo vector index
 make json-test       # EmberJSON ToolCodec self-tests
+make vec-test        # VectorIndex self-tests (SIMD top-k, embed parsing)
 make backend-demo    # standalone in-process backend (real model)
 make gate-op-demo    # refund gate as a Mojo custom op compiled into a MAX graph
 ./ignis session-save <dir>     # hold a conversation; persist timeline + KV (GPU)
@@ -274,8 +285,10 @@ search tool, remote backend) live alongside them.
 
 ```text
 ignis.mojo          in-process harness (timeline, Engine trait, policy, CLI)
-max_engine.py       in-process MAX inference core (PIPELINE_REGISTRY + generate_async)
+max_engine.py       in-process MAX inference core (PIPELINE_REGISTRY + generate_async,
+                    incl. EmbedEngine: the EMBEDDINGS_GENERATION pipeline)
 ignis_json.mojo     typed ToolCall + ToolCodec trait, backed by EmberJSON
+ignis_vec.mojo      Mojo-owned vector index: Embedder trait, SIMD cosine top-k
 max_backend.mojo    standalone in-process backend (real model)
 docs/extensions.md  how to add tools, policies, backends, and custom ops
 examples/           retail_recovery, coding_agent (live in-process),
