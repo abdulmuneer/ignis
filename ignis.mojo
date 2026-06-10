@@ -555,9 +555,20 @@ def run_live(event_log: String) raises:
     var device = String(os.environ.get("IGNIS_DEVICE", "cpu"))
     harness.kv_offload_dir = kv_dir
     harness.add_event("session.kv_offload_dir", "dir=" + kv_dir + " device=" + device)
+    # Opt-in standalone speculative decoding: a small draft proposes tokens, the
+    # target verifies them in one pass. Measured net-SLOWER for 8B+0.6B on H100
+    # (host overhead in MAX's spec pipeline) — see scripts/bench_speculative.py;
+    # exposed so other target/draft pairs can be measured through the harness.
+    var draft = String(os.environ.get("IGNIS_DRAFT_MODEL", ""))
+    if draft != "":
+        harness.add_event(
+            "model.speculative",
+            "method=standalone draft=" + draft + " num_speculative_tokens=2",
+        )
+        print("ignis: speculative decoding ON (draft=" + draft + ", k=2)")
     print("ignis: loading", model, "in-process via MAX (no curl, no serve);")
     print("       device=" + device, "on-disk KV at", kv_dir, "(disk KV activates on GPU)")
-    var py_engine = engine_mod.load(model, 2048, "bfloat16", device, True, kv_dir)
+    var py_engine = engine_mod.load(model, 2048, "bfloat16", device, True, kv_dir, 0.9, False, draft, 2)
     print("ignis: model ready.")
     var engine = MaxBackend(py_engine)
     run_retail(harness, engine)

@@ -45,6 +45,87 @@ from max.pipelines.modeling.types import (
 )
 
 
+def _patch_speculative_support() -> None:
+    """Backport three fixes the pinned build needs for standalone speculative
+    decoding (draft proposes k tokens, target verifies them in one pass). Each
+    patch is a no-op if the installed source no longer matches (i.e. fixed
+    upstream). Found by building; see docs/upstream-findings.md.
+
+    1. distributed_logits_postprocess: `Dim + TensorValue` TypeError when the
+       target graph is built with VARIABLE return_n_logits (fixed upstream
+       post-26.4.0.dev2026052406 by wrapping the Dim in a TensorValue).
+    2. SpeculativeDecodingPipelineBase builds the DRAFT model against
+       pipeline_config.model — the TARGET — so an 8B graph tries to load 0.6B
+       weights. Rebuild the draft against a config view whose 'main' is the
+       draft config.
+    3. The multi-step increment-cache-lengths rebuild drops
+       draft_attention_dispatch_metadata from KVCacheInputsPerDevice, leaving
+       the next draft step one graph input short.
+    """
+    import inspect
+    import textwrap
+
+    from max.nn.transformer import distributed_transformer as dt
+
+    src = inspect.getsource(dt.distributed_logits_postprocess)
+    bad = "last_indices[0].shape[0] + return_n_logits[0],"
+    if bad in src:
+        fixed = src.replace(
+            bad, "TensorValue(last_indices[0].shape[0]) + return_n_logits[0],"
+        )
+        exec(compile(fixed, dt.__file__ + " (ignis patch)", "exec"), dt.__dict__)
+
+    from max.pipelines.lib.speculative_decoding import base as spec_base
+
+    src = textwrap.dedent(
+        inspect.getsource(spec_base.SpeculativeDecodingPipelineBase.__init__)
+    )
+    anchor = "draft_weight_paths = draft_config.resolved_weight_paths()"
+    if anchor in src and "pipeline_config=self.pipeline_config," in src.split(anchor, 1)[1]:
+        head, tail = src.split(anchor, 1)
+        inject = (
+            anchor
+            + "\n    import copy as _copy"
+            + "\n    _draft_view = _copy.copy(self.pipeline_config)"
+            + "\n    _draft_view.models = self.pipeline_config.models.with_override("
+            + "'main', config=draft_config)\n"
+        )
+        tail = tail.replace(
+            "pipeline_config=self.pipeline_config,", "pipeline_config=_draft_view,", 1
+        )
+        ns = dict(spec_base.__dict__)
+        exec(
+            compile(
+                "from __future__ import annotations\n" + head + inject + tail,
+                spec_base.__file__ + " (ignis patch)",
+                "exec",
+            ),
+            ns,
+        )
+        spec_base.SpeculativeDecodingPipelineBase.__init__ = ns["__init__"]
+
+    from max.pipelines.kv_cache.paged_kv_cache import increment_cache_lengths as icl
+
+    src = inspect.getsource(icl._execute_ragged_increment_cache_lengths_graph)
+    anchor = "kv_scales=kv_scales[gidx],"
+    if anchor in src and "draft_attention_dispatch_metadata=" not in src:
+        fixed = src.replace(
+            anchor,
+            anchor
+            + "\n                    draft_attention_dispatch_metadata="
+            + "all_inputs[gidx].draft_attention_dispatch_metadata,",
+            1,
+        )
+        exec(
+            compile(
+                "from __future__ import annotations\n" + fixed,
+                icl.__file__ + " (ignis patch)",
+                "exec",
+            ),
+            icl.__dict__,
+        )
+
+
 class MaxEngine:
     """A single-process MAX text-generation pipeline."""
 
@@ -58,6 +139,8 @@ class MaxEngine:
         kv_offload_dir: str | None = None,
         device_memory_utilization: float = 0.9,
         use_debug_tiered_mode: bool = False,
+        draft_model: str | None = None,
+        num_speculative_tokens: int = 2,
     ) -> None:
         device_spec = DeviceSpec.cpu() if device == "cpu" else DeviceSpec.accelerator()
         # KV cache config. Baseline: in-process prefix reuse, reported per call as
@@ -106,9 +189,64 @@ class MaxEngine:
             max_length=max_length,
             kv_cache=kv_cache,
         )
-        self.config = PipelineConfig(models=ModelManifest({"main": model_config}))
+        if draft_model:
+            # Standalone speculative decoding: the draft proposes
+            # num_speculative_tokens, the target verifies them in one forward
+            # pass. GPU-measured on H100 (Qwen3-8B target + 0.6B draft): the
+            # MAX 26.4 spec pipeline carries ~5.5 ms/cycle of host overhead, so
+            # this is a net SLOWDOWN at 8B scale (141 vs 166 tok/s real;
+            # 210-300 tok/s at a synthetic 100% acceptance) — opt-in, measure
+            # before adopting for a given target/draft pair.
+            _patch_speculative_support()
+            from max.pipelines.lib.config.speculative_config import SpeculativeConfig
+
+            if self.kv_offload_dir:
+                # MAX requires every model in the manifest to use the same
+                # kv_connector, and a tiered (disk-offload) DRAFT cache is
+                # meaningless — the spec pipeline discards the draft KV manager.
+                # Speculative mode therefore forfeits durable KV: plain
+                # in-process prefix caching on both models.
+                print(
+                    "[ignis] speculative decoding: disabling the tiered disk-KV "
+                    f"connector ({self.kv_offload_dir}); draft+target fall back "
+                    "to the in-process prefix cache (no cross-process warm start)."
+                )
+                self.kv_offload_dir = None
+                kv_cache = KVCacheConfig(
+                    enable_prefix_caching=enable_prefix_caching,
+                    device_memory_utilization=device_memory_utilization,
+                )
+                model_config = MAXModelConfig(
+                    model_path=model_path,
+                    quantization_encoding=quantization_encoding,
+                    device_specs=[device_spec],
+                    max_length=max_length,
+                    kv_cache=kv_cache,
+                )
+            draft_config = MAXModelConfig(
+                model_path=draft_model,
+                quantization_encoding=quantization_encoding,
+                device_specs=[device_spec],
+                max_length=max_length,
+                kv_cache=KVCacheConfig(
+                    enable_prefix_caching=enable_prefix_caching,
+                    device_memory_utilization=device_memory_utilization,
+                ),
+            )
+            self.config = PipelineConfig(
+                models=ModelManifest(
+                    {"main": model_config, "draft": draft_config}
+                ),
+                speculative=SpeculativeConfig(
+                    speculative_method="standalone",
+                    num_speculative_tokens=num_speculative_tokens,
+                ),
+            )
+        else:
+            self.config = PipelineConfig(models=ModelManifest({"main": model_config}))
         self.tokenizer, self.pipeline = PIPELINE_REGISTRY.retrieve(self.config)
         self.model_path = model_path
+        self.draft_model = draft_model
 
     def _encode_prompt(self, messages, tools=None):
         """Render the chat template (with tool schemas, if any) and tokenize — ONCE.
@@ -272,6 +410,14 @@ class MaxEngine:
         # B3: early-stop the tool-call request once the closing tag is emitted.
         stop_marker = "</tool_call>" if tools else None
         logits_processors = [self._get_refund_suppressor()] if suppress_refund else None
+        if suppress_refund and self.draft_model:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "suppress_refund with a speculative draft model is UNVALIDATED: "
+                "the speculative sampler has not been verified to apply "
+                "logits_processors; rely on the host-side gate."
+            )
         result = asyncio.run(
             self._generate_async(
                 list(messages), max_new_tokens, tools, stop_marker, logits_processors
@@ -367,6 +513,8 @@ def load(
     kv_offload_dir: str | None = None,
     device_memory_utilization: float = 0.9,
     use_debug_tiered_mode: bool = False,
+    draft_model: str | None = None,
+    num_speculative_tokens: int = 2,
 ) -> MaxEngine:
     """Convenience constructor for the Mojo side."""
     return MaxEngine(
@@ -378,4 +526,6 @@ def load(
         kv_offload_dir,
         device_memory_utilization,
         use_debug_tiered_mode,
+        draft_model,
+        num_speculative_tokens,
     )

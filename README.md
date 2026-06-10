@@ -304,6 +304,20 @@ gate, and the append-only event log.
 
 ## Limitations
 
+- **Speculative decoding (standalone draft) is opt-in and measured net-slower
+  at this scale.** `IGNIS_DRAFT_MODEL=Qwen/Qwen3-0.6B` on a live run enables
+  MAX's standalone speculative decoding (draft proposes 2 tokens, the 8B target
+  verifies them in one pass; needs three Ignis-side patches to MAX 26.4, applied
+  automatically — see `_patch_speculative_support` in `max_engine.py`). On one
+  H100 it is a net slowdown: 141.6 tok/s vs the 165.7 tok/s baseline at the real
+  ~2.15-tokens/cycle acceptance, against a 212–306 tok/s synthetic-acceptance
+  ceiling — each verify cycle carries ~5.5 ms of host overhead in MAX's spec
+  pipeline, which exceeds what the cheap draft (540 tok/s alone) saves.
+  Reproduce with `scripts/bench_speculative.py`. Speculative mode keeps real
+  `num_cached_tokens` telemetry and prefix caching, but forfeits the tiered
+  disk-KV connector (incompatible connector requirements). MTP-proper
+  (DeepSeek-style multi-token-prediction heads) is registered in this build only
+  for DeepSeekV3-class checkpoints — out of reach on this hardware.
 - **Durable session resume (B1) — a real feature, validated on H100.** Not just the
   KV *primitive* (`scripts/verify_kv_warmstart.py` re-sends one prompt twice and
   hits disk on run 2), but a conversation **resumed across process death**:
