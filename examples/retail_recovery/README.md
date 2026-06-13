@@ -45,6 +45,16 @@ sequenceDiagram
     H->>L: compaction entry
 ```
 
+A fifth turn asks a **policy question** ("what exactly is your refund policy…"):
+the model routes it through the third tool, `get_capability_info(name)`, which
+fetches a curated spec (`refund_policy` / `shipping_exceptions`) **on demand as
+an appended tool result** — the L2 tier of the context hierarchy. The spec costs
+zero prompt tokens until a turn needs it, every fetch is instrumented
+(`spec.fetched name=… chars=…`), and an unknown spec name returns the available
+catalog so the model self-corrects. The scenario invariant requires the fetch
+(`assert_retail_invariants`), and the `spec_fetch` bucket of `./ignis eval-live`
+grades it against the real model.
+
 ## Run Deterministic Fixture
 
 From `ignis`:

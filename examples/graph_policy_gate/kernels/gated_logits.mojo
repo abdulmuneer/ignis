@@ -2,9 +2,9 @@
 #
 # gated_logits — a MAX custom op that enforces Ignis's refund policy IN THE GRAPH.
 #
-# This is the frontier the assessment named: an agent control decision running as
-# a compiled node co-resident with model-style tensor ops, not as host-side
-# control flow after generation. Concretely it is the *enforcement* half of
+# An agent control decision running as a compiled graph node co-resident with
+# model tensor ops, not as host-side control flow after generation. Concretely
+# it is the *enforcement* half of
 # constrained decoding: out = logits + mask, elementwise. The host computes a
 # `mask` from the exact order-id refund gate (0.0 to allow a token, a large
 # negative to forbid it); applying it in-graph drives a forbidden tool token's
@@ -17,14 +17,15 @@
 # `add_one` example (two inputs instead of a constant).
 #
 # ─────────────────────────────────────────────────────────────────────────────
-# VERIFIED: compiled and run on Mojo 1.0.0b2.dev2026052406 / modular
-# 26.4.0.dev2026052406 via `make gate-op-demo` (4/4 scenarios pass). The imports
-# below match Modular's canonical custom-op example verbatim
+# TOOLCHAIN NOTES (Mojo 1.0.0b2.dev2026052406 / modular 26.4.0.dev2026052406,
+# exercised via `make gate-op-demo`). The imports below match Modular's
+# canonical custom-op example verbatim
 # (modular/max/examples/custom_ops/kernels/add_constant.mojo): tensor types +
 # `foreach` from `extensibility`, `DeviceContext` from `std.gpu.host`, `IndexList`
 # from `std.utils.index`. The `InputTensor[..., ...]` trailing `...` unbinds a
-# required `static_spec` parameter (also canonical). Older `max.tensor` /
-# `runtime.asyncrt` / `utils.index` paths do NOT resolve on this build.
+# required `static_spec` parameter (also canonical). The `max.tensor` /
+# `runtime.asyncrt` / `utils.index` paths in older docs do NOT resolve on this
+# build — start from the canonical example, not the docs, when authoring an op.
 # ─────────────────────────────────────────────────────────────────────────────
 
 import compiler

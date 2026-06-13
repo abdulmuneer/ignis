@@ -1,5 +1,5 @@
-# Standalone live check for B1: cross-process on-disk KV warm-start via MAX's tiered
-# connector. Exercises the exact engine path added to max_engine.py (kv_offload_dir ->
+# Standalone live check: cross-process on-disk KV warm-start via MAX's tiered
+# connector. Exercises the engine path in max_engine.py (kv_offload_dir ->
 # tiered). Run it TWICE in separate processes sharing one kv_dir (GPU required):
 #
 #   rm -rf /tmp/ig-kv

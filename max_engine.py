@@ -2,8 +2,8 @@
 """In-process MAX inference engine for Ignis.
 
 Driven from Mojo via `std.python`, so the model executes inside the *same
-process* as the Mojo agent control plane — the ds4-style "harness and LLM share
-one runtime" property, with no `curl`, no REST hop, and no separate `max serve`.
+process* as the Mojo agent control plane — no `curl`, no REST hop, and no
+separate `max serve`.
 This is in-process, not pure Mojo: MAX's high-level inference API is Python, so
 the path is Mojo -> embedded CPython -> MAX's Python pipeline -> native kernels.
 That is the supported path, not a stopgap: MAX deprecated its Mojo-language
@@ -49,7 +49,7 @@ def _patch_speculative_support() -> None:
     """Backport three fixes the pinned build needs for standalone speculative
     decoding (draft proposes k tokens, target verifies them in one pass). Each
     patch is a no-op if the installed source no longer matches (i.e. fixed
-    upstream). Found by building; see docs/upstream-findings.md.
+    upstream). Details in docs/upstream-findings.md.
 
     1. distributed_logits_postprocess: `Dim + TensorValue` TypeError when the
        target graph is built with VARIABLE return_n_logits (fixed upstream
@@ -144,14 +144,12 @@ class MaxEngine:
     ) -> None:
         device_spec = DeviceSpec.cpu() if device == "cpu" else DeviceSpec.accelerator()
         # KV cache config. Baseline: in-process prefix reuse, reported per call as
-        # num_cached_tokens (the genuine cache-hit signal). When kv_offload_dir is
-        # set AND we are on an accelerator, switch on MAX's *tiered* connector
-        # (device -> host -> disk): prefix blocks are written through to disk and
-        # warm-restart ACROSS PROCESS LIFETIMES, so a later process resuming the
-        # same session skips prefill on the shared prefix — the ds4-style "the
-        # session is the on-disk KV cache" property, impossible over a stateless
-        # REST endpoint. The connector offloads *device* memory, so it needs a GPU;
-        # on CPU the cache is already on host and MAX raises "Unable to allocate
+        # num_cached_tokens. When kv_offload_dir is set AND we are on an
+        # accelerator, switch on MAX's *tiered* connector (device -> host -> disk):
+        # prefix blocks are written through to disk and survive the process, so a
+        # later process resuming the same session skips prefill on the shared
+        # prefix. The connector offloads *device* memory, so it needs a GPU; on
+        # CPU the cache is already on host and MAX raises "Unable to allocate
         # host offload buffer for already-on-CPU buffers". Gate on device and fall
         # back (never crash) to the in-process prefix cache on CPU.
         kv_cache = KVCacheConfig(
@@ -161,11 +159,11 @@ class MaxEngine:
         self.kv_offload_dir = None
         if kv_offload_dir and device != "cpu":
             os.makedirs(kv_offload_dir, exist_ok=True)
-            # use_debug_tiered_mode selects DebugTieredConnector, which does
-            # synchronous GPU→host→disk writes so blocks are on disk before the
-            # process exits. The regular TieredConnector's shutdown drops
-            # pending d2h-complete-but-not-yet-submitted writes, so without
-            # this flag the disk dir stays empty for short sessions.
+            # Leave use_debug_tiered_mode=False. It selects MAX's
+            # DebugTieredConnector, whose DebugDiskTier lacks wait_for_writes —
+            # the post-generation flush in _generate_async then fails and
+            # NOTHING reaches disk. The regular connector + that flush is the
+            # combination that actually persists blocks.
             kv_cache = KVCacheConfig(
                 enable_prefix_caching=True,  # the tiered connector requires it
                 device_memory_utilization=device_memory_utilization,
@@ -192,11 +190,10 @@ class MaxEngine:
         if draft_model:
             # Standalone speculative decoding: the draft proposes
             # num_speculative_tokens, the target verifies them in one forward
-            # pass. GPU-measured on H100 (Qwen3-8B target + 0.6B draft): the
-            # MAX 26.4 spec pipeline carries ~5.5 ms/cycle of host overhead, so
-            # this is a net SLOWDOWN at 8B scale (141 vs 166 tok/s real;
-            # 210-300 tok/s at a synthetic 100% acceptance) — opt-in, measure
-            # before adopting for a given target/draft pair.
+            # pass. The MAX 26.4 spec pipeline carries ~5.5 ms/cycle of host
+            # overhead, which makes an 8B target + 0.6B draft a net SLOWDOWN
+            # (141 vs 166 tok/s on one H100). Opt-in: benchmark your pair with
+            # scripts/bench_speculative.py before enabling.
             _patch_speculative_support()
             from max.pipelines.lib.config.speculative_config import SpeculativeConfig
 
@@ -254,7 +251,7 @@ class MaxEngine:
         The token ids are reused as BOTH the prompt-token metric and the request
         prompt, so the pipeline does not render+tokenize a second time (one pass per
         call instead of two). Rendering *with* tools also makes prompt_tokens
-        tools-aware, which the old count-only path undercounted.
+        tools-aware: the chat template injects the tool schemas into the prompt.
         """
         rendered = self.tokenizer.delegate.apply_chat_template(
             list(messages), tools=tools, tokenize=False, add_generation_prompt=True
@@ -301,7 +298,7 @@ class MaxEngine:
     async def _generate_async(
         self, messages, max_new_tokens: int, tools=None, stop_marker=None, logits_processors=None
     ) -> dict:
-        # C: render + tokenize ONCE; reuse the ids as the prompt and the metric.
+        # Render + tokenize ONCE; reuse the ids as the prompt and the metric.
         try:
             prompt_ids = self._encode_prompt(messages, tools)
             prompt_tokens = len(prompt_ids)
@@ -322,15 +319,15 @@ class MaxEngine:
             text += self.tokenizer.delegate.decode(
                 output.tokens, skip_special_tokens=True
             )
-            # B3: stop as soon as the tool call is closed. We break AFTER the tag is
+            # Stop as soon as the tool call is closed. We break AFTER the tag is
             # in `text`, so the closing </tool_call> is preserved and the harness
             # still sees a terminated call — and we avoid generating to
-            # max_new_tokens. Done harness-side (reliable) rather than via a sampler
-            # stop string, which would strip the tag and break parsing.
+            # max_new_tokens. Done harness-side rather than via a sampler stop
+            # string, which would strip the tag and break parsing.
             if stop_marker and stop_marker in text:
                 break
         if self.kv_offload_dir:
-            # B1 post-generation flush: the pipeline calls offload() at the
+            # Post-generation flush: the pipeline calls offload() at the
             # START of each step using the PREVIOUS step's committed blocks.
             # A short session whose full generation fits in one batch step
             # never triggers a subsequent offload(), so committed blocks are
@@ -365,9 +362,9 @@ class MaxEngine:
     def _get_refund_suppressor(self):
         """Lazily build + cache the refund-gate logits processor.
 
-        Lives in examples/graph_policy_gate (a spike feature), imported on demand
-        so the default path is untouched. It reads the refund tool-name token ids
-        off this engine's HF tokenizer.
+        Lives in examples/graph_policy_gate, imported on demand so the default
+        path is untouched. It reads the refund tool-name token ids off this
+        engine's HF tokenizer.
         """
         if getattr(self, "_refund_suppressor", None) is None:
             ex = os.path.join(
@@ -407,7 +404,7 @@ class MaxEngine:
         """
         messages = json.loads(messages_json)
         tools = json.loads(tools_json) if tools_json else None
-        # B3: early-stop the tool-call request once the closing tag is emitted.
+        # Early-stop the tool-call request once the closing tag is emitted.
         stop_marker = "</tool_call>" if tools else None
         logits_processors = [self._get_refund_suppressor()] if suppress_refund else None
         if suppress_refund and self.draft_model:
@@ -431,8 +428,8 @@ class EmbedEngine:
 
     Same PIPELINE_REGISTRY.retrieve() path as text generation, with
     task=EMBEDDINGS_GENERATION — so the embedder shares the OS process with the
-    LLM and the Mojo control plane (verified: no context conflict between the two
-    pipelines in one process). The harness owns the vector index in Mojo; this
+    LLM and the Mojo control plane (the two pipelines coexist in one process
+    without a context conflict). The harness owns the vector index in Mojo; this
     class only turns text into vectors.
     """
 

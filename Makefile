@@ -16,7 +16,7 @@ EMBERJSON_DIR ?= third_party/EmberJSON
 EMBERJSON_REPO ?= https://github.com/bgreni/EmberJSON
 INCLUDES = -I $(EMBERJSON_DIR) -I .
 
-.PHONY: deps build json-test vec-test eval test retail-fixture retail-live coding-fixture coding-live rag-fixture rag-live backend-demo gate-op-demo clean help
+.PHONY: deps build json-test vec-test eval eval-live test retail-fixture retail-live coding-fixture coding-live rag-fixture rag-live nav-fixture nav-live backend-demo gate-op-demo clean help
 
 deps:
 	@if [ ! -d "$(EMBERJSON_DIR)/emberjson" ]; then \
@@ -47,6 +47,12 @@ eval: build
 # eval (no model).
 test: build json-test vec-test eval
 
+# ACCURACY tier (real model, GPU recommended): paraphrase buckets graded from
+# typed tool calls / policy events / retrieval hits. A measurement artifact
+# (eval_live_report.json), NOT a CI gate — always exits 0. Needs the MAX venv.
+eval-live: build
+	./$(BIN) eval-live
+
 retail-fixture: build
 	./$(BIN) retail-fixture $(EVENT_LOG)
 
@@ -70,15 +76,24 @@ rag-fixture: build
 rag-live: build
 	./$(BIN) rag-live $(EVENT_LOG)
 
-# Standalone in-process backend spike (also real Qwen3-8B).
+nav-fixture: build
+	./$(BIN) nav-fixture $(EVENT_LOG)
+
+# L3 escape hatch: the agent answers API questions by grepping a raw source
+# tome (default: the installed `max` package). IGNIS_API_ROOT overrides the
+# tome root; IGNIS_NAV_QUESTION the question. Needs the MAX venv active.
+nav-live: build
+	./$(BIN) nav-live $(EVENT_LOG)
+
+# Standalone in-process backend demo (also real Qwen3-8B).
 backend-demo: deps
 	$(MOJO) build $(INCLUDES) max_backend.mojo -o /tmp/ignis-backend && /tmp/ignis-backend
 
-# Custom-op spike: compile the refund policy's ENFORCEMENT (logit masking) into a
+# Custom-op demo: compile the refund policy's ENFORCEMENT (logit masking) into a
 # MAX graph as a Mojo custom op (examples/graph_policy_gate/kernels/gated_logits.mojo)
 # and enforce it in-graph across the 4 retail confirmation turns. Standalone (not
 # part of ./ignis). Needs the MAX venv active so the embedded interpreter resolves
-# max.graph/max.engine (4/4 scenarios pass on the verified dev2026052406 toolchain).
+# max.graph/max.engine (4/4 scenarios pass on the pinned dev2026052406 toolchain).
 gate-op-demo: deps
 	$(MOJO) build $(INCLUDES) examples/graph_policy_gate/policy_gate_demo.mojo -o /tmp/ignis-gate-demo && /tmp/ignis-gate-demo
 

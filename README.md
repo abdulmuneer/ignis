@@ -141,14 +141,36 @@ explicit, negation-guarded confirmation whose `order_id` matches the pending one
 yields `policy.approved` and execution. A bare "yes" (e.g. inside "yesterday")
 cannot approve, and confirming one order cannot approve another.
 
+**Context contract (L1/L2/L3).** The model-facing context is built as a cache
+hierarchy, and — because the harness owns a *literal* KV cache — the tiers obey
+one rule: **the resident prompt stays byte-stable; discovery arrives appended.**
+
+- **L1** — the short system prompt + tool schemas, resident every call. Stable
+  bytes mean MAX's prefix cache serves them after turn 1 (`cached_tokens`).
+- **L2** — curated capability specs (`get_capability_info`): hand-written,
+  gotcha-aware English fetched on demand as an appended **tool result** — never
+  a prompt or schema mutation, which would invalidate the KV prefix. Each fetch
+  is instrumented (`spec.fetched name=… chars=…`), so the event log carries the
+  data to promote a hot spec into L1 empirically.
+- **L3** — the escape hatch: a raw source tome mined with validated grep tools
+  (`examples/api_navigator`, `nav-live` greps the installed `max` package).
+  Instrumented as `nav.grep pattern=… matches=…`.
+
+Tool results are **consequence reports**, not echoes: `write_file` returns a
+measured line diff plus a MUST FIX parse triage computed from the file the
+write actually produced; `read_file` returns numbered, windowed lines.
+
 **Event contract.** Append-only, JSONL-style records. Families:
 
 - `session.*` — creation, entries appended, compaction, resume.
 - `turn.*` — turn boundaries.
 - `model.cache_report` — real `prompt_tokens` / `cached_tokens` /
   `generated_tokens`, `source=max_num_cached_tokens` (nothing fabricated).
-- `tool.*` — proposed, validated, approval_requested, finished, parse_error.
+- `tool.*` — proposed, validated, approval_requested, finished, parse_error,
+  diff_report (write consequences).
 - `policy.*` — denied, approved, confirmation_received.
+- `spec.fetched` / `nav.grep` / `nav.read` / `rag.search` — L2/L3 discovery
+  instrumentation (which tier served what, and what missed).
 - `telemetry.snapshot` — per-turn counters (cache-hit turns, replay records).
 
 ## Requirements
@@ -196,6 +218,10 @@ make coding-fixture  # coding scenario, FixtureBackend (no model)
 make coding-live     # real in-process Qwen/Qwen3-8B coding scenario
 make rag-fixture     # RAG doc-search scenario, FixtureEmbedder (no model)
 make rag-live        # real LLM + embedding model in ONE process, Mojo vector index
+make nav-fixture     # L3 api-navigator scenario over the fixture tome (no model)
+make nav-live        # mine the installed `max` source with validated grep tools
+make eval-live       # ACCURACY tier: real model over paraphrase buckets, graded
+                     # from typed calls/events; report artifact, never a CI gate
 make json-test       # EmberJSON ToolCodec self-tests
 make vec-test        # VectorIndex self-tests (SIMD top-k, embed parsing)
 make backend-demo    # standalone in-process backend (real model)
@@ -215,7 +241,15 @@ make test
 
 `make test` builds `ignis`, runs the EmberJSON `ToolCodec` self-tests, and runs
 the deterministic behavioral eval, asserting the runtime invariants
-(approval-gated refund, real cache report, non-destructive compaction).
+(approval-gated refund, real cache report, write-diff triage, validated tool
+arguments, non-destructive compaction).
+
+The deterministic eval grades the **harness** and gates CI. A second tier,
+`make eval-live`, grades the **agent**: the real model over paraphrase buckets
+(tool selection, gate discipline, retrieval grounding, spec fetching,
+off-script safety), scored programmatically from the typed tool calls and
+events — no LLM judge. It writes `eval_live_report.json` and always exits 0:
+model-dependent accuracy is a measurement, not a build gate.
 
 Real in-process inference (loads Qwen3-8B in this process; slow on CPU):
 
@@ -278,8 +312,11 @@ inside a live in-process Qwen3 via `SamplingParams.logits_processors` — the
 Mojo-native frontier, built and verified. A fourth,
 [examples/grammar_policy_gate/README.md](examples/grammar_policy_gate/README.md),
 makes that enforcement *airtight* by driving MAX's own llguidance grammar from the
-policy (GPU-only). Three more paste-in extension sketches (banking policy, RAG
-search tool, remote backend) live alongside them.
+policy (GPU-only). A fifth, [examples/api_navigator/README.md](examples/api_navigator/README.md),
+is the context hierarchy's L3 escape hatch: the agent answers API questions by
+grepping a raw source tome — live, the installed `max` package itself — through
+validated, read-only tools. Three more paste-in extension sketches (banking
+policy, RAG search tool, remote backend) live alongside them.
 
 ## Layout
 
@@ -290,8 +327,9 @@ max_engine.py       in-process MAX inference core (PIPELINE_REGISTRY + generate_
 ignis_json.mojo     typed ToolCall + ToolCodec trait, backed by EmberJSON
 ignis_vec.mojo      Mojo-owned vector index: Embedder trait, SIMD cosine top-k
 max_backend.mojo    standalone in-process backend (real model)
-docs/extensions.md  how to add tools, policies, backends, and custom ops
+docs/extensions.md  how to add tools, policies, backends, specs, and custom ops
 examples/           retail_recovery, coding_agent (live in-process),
+                    api_navigator (L3: grep a raw source tome via validated tools),
                     graph_policy_gate (policy as a Mojo custom op + live logit enforcement),
                     grammar_policy_gate (airtight policy via MAX's llguidance grammar, GPU)
 ```

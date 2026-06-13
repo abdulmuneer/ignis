@@ -34,3 +34,8 @@ test = { cmd = "./ignis eval", depends-on = ["build", "json-test", "vec-test"] }
 retail-live = { cmd = "./ignis retail-live events.log", depends-on = ["build"] }
 coding-live = { cmd = "./ignis coding-live events.log", depends-on = ["build"] }
 rag-live = { cmd = "./ignis rag-live events.log", depends-on = ["build"] }
+nav-fixture = { cmd = "./ignis nav-fixture events.log", depends-on = ["build"] }
+nav-live = { cmd = "./ignis nav-live events.log", depends-on = ["build"] }
+# Accuracy tier: real model over paraphrase buckets, graded from typed
+# calls/events; writes eval_live_report.json, always exits 0 (not a CI gate).
+eval-live = { cmd = "./ignis eval-live", depends-on = ["build"] }

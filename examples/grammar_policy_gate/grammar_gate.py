@@ -13,9 +13,9 @@ logits-processor demo. Gate closed -> enum excludes `issue_refund_quote`; gate
 open (an explicit confirmation whose order id matches the pending one) -> enum
 includes it.
 
-VERIFIED on Mojo/MAX 26.4.0.dev2026052406, a real in-process Qwen3-0.6B on one
-H100 (see verify_grammar_gate.py). Honest constraints, all real and all found by
-building this (see README):
+Runs on MAX 26.4.0.dev2026052406 with a real in-process Qwen3 on a GPU (see
+verify_grammar_gate.py). Constraints to know before using this path (details in
+the README):
   - GPU ONLY. `enable_structured_output` raises on CPU by design, so unlike the
     rest of Ignis this path needs an accelerator.
   - The bare `PIPELINE_REGISTRY.retrieve` path needs `runtime.max_batch_size = 1`,
