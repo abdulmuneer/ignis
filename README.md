@@ -44,17 +44,20 @@ deterministic fixture backend runs the same harness with no model for fast CI.
 ## Runtime Shape
 
 ```mermaid
-flowchart LR
-    User["User turn"] --> Harness["Ignis (Mojo)"]
-    Harness --> Timeline["List[SessionEntry]<br/>prompt-visible render"]
-    Harness -->|std.python| Engine["MaxBackend → max_engine.py"]
-    Engine -->|in-process| MAX["MAX pipeline<br/>Qwen/Qwen3-8B + KV prefix cache"]
-    MAX --> Engine
-    Engine --> Codec["EmberJSON ToolCodec<br/>exact bytes + typed ToolCall"]
-    Codec --> Policy["Exact-confirmation policy"]
-    Policy --> Tools["Tool executor"]
-    Tools --> Harness
-    Harness --> Log["Append-only events + real cache metrics"]
+flowchart TB
+    User(["User turn"]) --> H
+
+    subgraph proc["one OS process — no max serve, no REST hop"]
+      direction TB
+      H["Ignis harness (Mojo)<br/>timeline · prompt render · telemetry"]
+      H -->|"std.python →<br/>messages + tool schemas"| M["MAX pipeline (Python + native kernels)<br/>Qwen/Qwen3-8B · KV prefix cache"]
+      M -->|"← generated text +<br/>real num_cached_tokens"| Codec["EmberJSON ToolCodec<br/>exact bytes → typed ToolCall"]
+      Codec --> Policy["order-id-bound confirmation gate"]
+      Policy --> Tools["tool executor"]
+      Tools --> H
+    end
+
+    H --> Log[["append-only event log<br/>real cache metrics · replay bytes"]]
 ```
 
 A tool turn is two in-process model calls: (1) with tool schemas → the model's
@@ -356,7 +359,7 @@ gate, and the append-only event log.
   disk-KV connector (incompatible connector requirements). MTP-proper
   (DeepSeek-style multi-token-prediction heads) is registered in this build only
   for DeepSeekV3-class checkpoints — out of reach on this hardware.
-- **Durable session resume (B1) — a real feature, validated on H100.** Not just the
+- **Durable session resume — a real feature, validated on H100.** Not just the
   KV *primitive* (`scripts/verify_kv_warmstart.py` re-sends one prompt twice and
   hits disk on run 2), but a conversation **resumed across process death**:
   `./ignis session-save <dir>` holds a conversation and persists the timeline; a
@@ -368,8 +371,8 @@ gate, and the append-only event log.
   tiered connector + `max_engine.py`'s post-generation flush — `use_debug_tiered_mode`
   selects a connector whose disk tier lacks `wait_for_writes`, so the flush no-ops
   and nothing is written. **GPU-gated**; on CPU Ignis logs and falls back to the
-  in-process prefix cache. See `docs/gpu-validation.md` §2 for the `TieredConnector`
-  workarounds.
+  in-process prefix cache. The three `TieredConnector` workarounds live in
+  `_generate_async` (`max_engine.py`), each commented at the call site.
 
 ## Boundaries & open questions
 
@@ -389,7 +392,7 @@ gate, and the append-only event log.
   `max serve` endpoint too. The properties that *require* one process are the open
   ones: durable session resume, a boundary-free data path (no per-turn JSON
   re-serialize + re-tokenize), and logit/token-level control. Ignis now delivers
-  durable session resume (B1, below) — a conversation continued in a fresh process
+  durable session resume (below) — a conversation continued in a fresh process
   with the model's KV warm, which a stateless REST server cannot offer;
   **logit-level control** — the refund gate
   enforced inside live generation via `SamplingParams.logits_processors`
@@ -409,27 +412,20 @@ gate, and the append-only event log.
   policy as a graph node (`make gate-op-demo`, 4/4), and — via MAX's
   `SamplingParams.logits_processors` seam — runs on a **live in-process Qwen3's
   logits at every decode step**, making the refund tool name unformable until the
-  gate opens (`verify_live_gate.py` → `LIVE_GATE_OK`). The kernel is authored in
-  `def` (not `fn`), and its imports resolve from `extensibility` + `std.gpu.host` +
-  `std.utils.index`. Honest caveat: the live enforcement is naive token-id
+  gate opens (`verify_live_gate.py` → `LIVE_GATE_OK`). Its kernel imports resolve
+  from `extensibility` + `std.gpu.host` + `std.utils.index` on this build. Honest
+  caveat: the live enforcement is naive token-id
   suppression, not airtight grammar-constrained decoding; the host's exact-name
   validator + order-id gate stay authoritative. Still open: fusing the op as a node
   **inside** MAX's own sampler subgraph (no per-step Python callback).
-- **Durable session resume (B1) — the one capability MAX does not already give you.**
+- **Durable session resume — the one capability MAX does not already give you.**
   MAX's `tiered` connector persists KV blocks to disk keyed by token-prefix hash, but
   MAX has no notion of a conversation: it won't store your history and doesn't know a
-  new process is "the same session." Ignis supplies that binding.
-  `IgnisCore.save_session(dir)` persists the timeline (`session.json` +
-  `timeline.jsonl`); `resume_session(dir, model)` restores it so `render_messages()`
-  reproduces the **byte-identical** token prefix the on-disk KV was keyed on; the same
-  dir is the `kv_offload_dir`, so a fresh process warm-starts. `./ignis session-save`
-  then a separate `./ignis session-resume` → `SESSION_RESUME_OK
-  kv_warmstart_tokens=1152` (the restored conversation's prefill served from disk; the
-  model continues, no replay). The byte-identical-render invariant — the load-bearing
-  guarantee — has model-free CI (`sc_session_resume_roundtrip`). **GPU-gated**; on CPU
-  Ignis falls back to the in-process prefix cache. Uses the regular `TieredConnector` +
-  the post-generation flush (see `docs/gpu-validation.md` §2); `use_debug_tiered_mode`
-  silently writes nothing (its disk tier has no `wait_for_writes`).
+  new process is "the same session." Ignis supplies that binding — it persists the
+  timeline and re-renders it to the **byte-identical** token prefix the on-disk KV was
+  keyed on, so a fresh process warm-starts a real conversation instead of re-prefilling.
+  That binding is the novel slice; the mechanics, telemetry, GPU-gating, and CI guard
+  are under *Limitations* above.
 - The retail tools and results are illustrative; the harness layer (timeline,
   policy, replay, metrics) is the substance.
 - Confirmation intent is a coarse keyword signal; the real safety is the

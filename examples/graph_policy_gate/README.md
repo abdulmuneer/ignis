@@ -16,7 +16,7 @@
 
 ## What this is
 
-The Ignis assessment names the real Mojo-MAX frontier: stop running agent
+The real Mojo-MAX frontier for an agent harness is this: stop running agent
 control logic as host-side code *next to* the model and start compiling it *into
 the model's graph* as a Mojo custom op (`@compiler.register` / `ops.custom`).
 This spike takes the first real step on that path for Ignis's signature policy —
