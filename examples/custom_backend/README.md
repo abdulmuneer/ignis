@@ -10,10 +10,13 @@ This is useful for:
 - Comparing harness behavior across providers (together.ai, Ollama, OpenAI)
 - Running the harness on a machine without a local GPU while a remote GPU serves the model
 
-**Trade-off vs. `MaxBackend`:** `cached_tokens` is always 0. Prefix caching may
-still occur inside the server, but the REST boundary hides it — you cannot read
-`num_cached_tokens` through HTTP. In-process is the only path to real cache
-telemetry.
+**Trade-off vs. `MaxBackend`:** `cached_tokens` reads 0 here because
+`remote_backend.py` does not parse the server's usage field. Prefix caching still
+happens inside the server, and an OpenAI-compatible endpoint *can* surface it via
+`usage.prompt_tokens_details.cached_tokens` (`max serve` does) — but you depend on
+the server to populate it, and you get OpenAI's coarser accounting rather than
+MAX's page-granular number. In-process reads `num_cached_tokens` directly and
+unconditionally.
 
 ## What it adds to ignis.mojo
 
@@ -26,9 +29,10 @@ this struct into `ignis.mojo` next to `MaxBackend`.
 struct RemoteBackend(Engine, Copyable, Movable):
     """Engine backend that calls an OpenAI-compatible endpoint over HTTP.
 
-    cached_tokens is always 0 — the REST boundary gives no access to the
-    server's internal KV cache. All other harness behavior is identical to
-    MaxBackend: same ToolCodec, same policy, same event log.
+    cached_tokens is reported as 0 — this module does not parse the server's
+    OpenAI usage field (where a max serve endpoint can expose cache reuse). All
+    other harness behavior is identical to MaxBackend: same ToolCodec, same
+    policy, same event log.
 
     endpoint: base URL, e.g. "http://localhost:8000"
     model:    model name, e.g. "Qwen/Qwen3-8B"
@@ -108,8 +112,10 @@ difference: every `model.cache_report` will read `cached_tokens=0`.
 {"kind":"model.cache_report","details":"prompt_tokens=256 cached_tokens=0 ..."}
 ```
 
-This is correct: the REST boundary makes cache state invisible. If you need real
-cache numbers, `MaxBackend` (in-process) is the only path.
+That 0 reflects this backend, not a hard REST limit: a server can report cache
+reuse in the OpenAI `usage` field, and you could parse it here. What in-process
+gives you is MAX's own page-granular `num_cached_tokens`, directly and without
+depending on the server to expose it.
 
 ## Extending to other providers
 
