@@ -15,11 +15,17 @@ flowchart TB
     Kind --> Tool["Tool"]
     Kind --> Policy["Policy gate"]
     Kind --> Backend["Engine backend"]
+    Kind --> Embed["Embedder / retrieval"]
+    Kind --> Tier["Context tier (L2 spec / L3 tome)"]
     Kind --> Telemetry["Telemetry sink"]
     Kind --> CustomOp["Custom op (logit/graph)"]
     Tool --> Schema["tools_json schema"]
     Tool --> Exec["execute_tool branch"]
+    Tier --> Spec["capability_spec entry"]
+    Tier --> Tome["validated grep/read tools"]
     Backend --> Trait["implement trait Engine"]
+    Embed --> ETrait["implement trait Embedder"]
+    Embed --> Index["Mojo VectorIndex (SIMD top-k)"]
     Policy --> Events["tool.* / policy.* events"]
     Telemetry --> Log["append-only events"]
     CustomOp --> Register["@compiler.register kernel"]
@@ -60,7 +66,26 @@ def execute_tool(name: String, order_id: String) -> String:
 The model decides when to call it; the harness parses the model's exact bytes,
 validates `order_id`, and executes the typed call — no intent heuristic selects
 or bypasses it. Arguments are read with `call.arg("order_id")` (EmberJSON), not
-substring scanning.
+substring scanning; integer JSON arguments (e.g. `{"start": 12}`) are coerced to
+decimal strings by `arg()`.
+
+**The tool-result contract: report consequences, deterministically.** A tool
+result is everything the model knows about what just happened, so the
+bread-and-butter tools return engineered reports, not echoes: `write_file`
+returns a *measured* line diff plus a parse triage (`MUST FIX` leads the report
+when the written file no longer parses — computed by re-parsing the actual
+file, never from intent) and emits `tool.diff_report path=… added=… removed=…
+parse=ok|fail`; `read_file` returns numbered lines, windowed with honest counts
+for long files. Two rules for any new tool result:
+
+1. **Deterministic bytes.** No timestamps, no unsorted output, no
+   machine-specific paths — prompt-visible entries must re-render
+   byte-identically or durable-session resume silently loses its KV warm-start.
+2. **Validate model-controlled arguments.** Anything that reaches the
+   filesystem or a shell passes an allowlist validator first (`safe_rel_path`,
+   `safe_grep_pattern`), refuses with `tool.validation_failed` plus a
+   self-correction message, and carries a failing-when-broken eval scenario
+   (`sc_unsafe_write_path_rejected`, `sc_nav_injection_rejected`).
 
 ## Policy Extensions
 
@@ -103,6 +128,88 @@ Existing backends:
 A new backend (e.g. a different model, a quantized variant, or a remote engine)
 just needs to return an `EngineResult` with real token stats. `process_turn[E:
 Engine]` is generic, so nothing else changes.
+
+**Engine-level option — speculative decoding.** `MaxBackend`'s engine accepts a
+`draft_model` (env `IGNIS_DRAFT_MODEL` on live runs): MAX's standalone
+speculative decoding, where the draft proposes tokens and the target verifies
+them in one pass. It needs three Ignis-side patches to MAX 26.4 (applied
+automatically; see `_patch_speculative_support` in `max_engine.py`) and is
+**measured net-slower** for Qwen3-8B + 0.6B on H100 — benchmark your pair with
+`scripts/bench_speculative.py` before enabling. Spec mode keeps real
+`num_cached_tokens` telemetry but forfeits the tiered disk-KV connector.
+
+## Embedder / Retrieval Extensions (the second in-process pipeline)
+
+The in-process RAG path mirrors the `Engine` pattern with a second trait
+(`ignis_vec.mojo`):
+
+```mojo
+trait Embedder:
+    def embed(mut self, text: String) raises -> List[Float32]: ...
+```
+
+- `MaxEmbedder` (in `ignis.mojo`) bridges to `max_engine.EmbedEngine`, a real MAX
+  embeddings pipeline retrieved through the same seam as the LLM —
+  `PIPELINE_REGISTRY.retrieve(config, task=PipelineTask.EMBEDDINGS_GENERATION)` —
+  so the embedding model shares the OS process with the LLM and the harness
+  (verified: both pipelines coexist with no context conflict).
+- `FixtureEmbedder` produces deterministic keyword-feature vectors so retrieval
+  behavior runs in model-free CI (`sc_rag_*` eval scenarios).
+- **Mojo owns the index**: `VectorIndex` stores vectors in a flat `Float32`
+  buffer and ranks with a SIMD dot-product top-k kernel (`make vec-test` runs its
+  self-tests). Vectors are L2-normalized at the Python boundary (`embed_raw`), so
+  the Mojo dot product **is** cosine similarity — keep that invariant if you swap
+  embedding models (MAX's pooled embeddings are NOT unit vectors).
+
+To extend: swap the embedding model via `IGNIS_EMBED_MODEL` (any registered
+`EMBEDDINGS_GENERATION` architecture — `sentence-transformers/all-mpnet-base-v2`,
+`Qwen/Qwen3-Embedding-0.6B/4B/8B`), replace the corpus in `rag_corpus_*()`, or
+implement `Embedder` for a different vector source. A retrieval extension is
+complete when a crafted query's expected top doc is pinned in a model-free eval
+scenario (see `sc_rag_fixture_ranking`) and the `rag.search` event carries the
+real hit ids and scores.
+
+## Context-Tier Extensions (L2 specs and L3 tomes)
+
+Model-facing context is a cache hierarchy — L1 is the short resident system
+prompt + tool schemas; L2 is curated knowledge fetched on demand; L3 is a raw
+escape-hatch corpus — and because Ignis owns a **literal** KV cache, one rule
+governs every tier extension:
+
+> **The resident prefix stays byte-stable; discovery arrives appended.**
+> Tool schemas render into the chat template's system block (the FRONT of the
+> token prefix), so mutating the schema set or system prompt mid-session
+> invalidates MAX's KV prefix from that point on — silently, visible only as
+> `cached_tokens` collapsing in `model.cache_report`. A fetched spec or grep
+> result arrives as an appended tool-result entry; the prefix never moves.
+
+**Adding an L2 spec** (`get_capability_info`): add an entry to
+`capability_spec()` (curated, gotcha-aware English — the canonical recipe, not
+signatures), list its name in the tool description and the system-prompt
+signpost, and keep the text deterministic. Every fetch emits
+`spec.fetched name=… chars=…` and unknown names return the spec catalog to the
+model (an auditable, self-correcting miss). Counting `spec.fetched` frequency
+per session against the spec's token cost is the data for promoting a hot spec
+into L1 — make placement decisions from the event log, not taste.
+
+**Adding an L3 tome** (`examples/api_navigator`): point the validated grep/read
+tools (`grep_api`, `read_api_lines`) at a raw source tree (`IGNIS_API_ROOT`;
+the live default is the installed `max` package) and write the SKILL — a ~10
+line system prompt describing the tree's shape and the mining recipe. Searches
+are instrumented (`nav.grep pattern=… matches=…`); reads are line-capped. The
+results must stay deterministic (the grep pipes through `LC_ALL=C sort`), and
+the pattern/path validators are non-negotiable (see the tool-result contract
+above).
+
+**Expressive substrates — the line to hold.** A Shortcut-style `execute_code`
+tool maximizes expressivity but dissolves Ignis's enforcement: the logit and
+grammar gates bind to *tool names*, and code can effect a refund a hundred ways,
+none of them named. If you ever add a code substrate, hold this line: **code may
+observe; only typed tools may act.** A read-only compute/query tool cannot
+violate a policy gate because it cannot act, so enforcement is unaffected — but
+"read-only" must be enforced by what the exposed functions can reach, not by
+trust: in-process CPython via `std.python` is **not** a sandbox. Consequential
+writes stay on named, enumerable, gated tools.
 
 ## Custom Op Extensions (the Mojo-native frontier)
 
@@ -195,6 +302,15 @@ it is testable with no model). Examples:
 - A tool extension proves its `tool.finished` / typed-call path is exercised.
 - A policy extension proves both denial and approval are observable.
 - A backend extension proves `model.cache_report` carries real stats.
+- A context-tier extension proves the fetch is instrumented (`spec.fetched` /
+  `nav.grep`) and its validators refuse unsafe input.
+
+The deterministic eval gates CI and grades the **harness**. If an extension
+changes model-facing behavior (a new tool, a reworded prompt, a new spec), also
+add cases to the **accuracy tier** — `./ignis eval-live` — which grades the real
+model over paraphrase buckets, scored programmatically from typed calls and
+events (no LLM judge). It writes `eval_live_report.json` and always exits 0:
+model-dependent accuracy is a measurement to track, not a build gate.
 
 ## Security Notes
 

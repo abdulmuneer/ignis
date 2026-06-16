@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ignis spike: the refund policy's ENFORCEMENT compiled into a MAX graph.
+"""Ignis example: the refund policy's ENFORCEMENT compiled into a MAX graph.
 
 Standalone (like max_backend.mojo — NOT part of ./ignis). It drives the
 `gated_logits` Mojo custom op through the Python graph wrapper and replays the
@@ -27,8 +27,8 @@ Build then run (NOT `mojo run`):
     VIRTUAL_ENV=/path/.venv PATH=/path/.venv/bin:$PATH /tmp/ignis-gate-demo
 or simply: `make gate-op-demo`.
 
-VERIFIED: compiled and run on Mojo 1.0.0b2.dev2026052406 / modular
-26.4.0.dev2026052406; all 4 scenarios pass (GATE_OP_DEMO_OK).
+Toolchain: builds and runs on the pinned Mojo 1.0.0b2.dev2026052406 / modular
+26.4.0.dev2026052406; prints GATE_OP_DEMO_OK when all 4 scenarios pass.
 """
 
 from std.python import Python, PythonObject

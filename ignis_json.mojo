@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Typed tool-call boundary for Ignis (item #4), backed by EmberJSON.
+"""Typed tool-call boundary for Ignis, backed by EmberJSON.
 
-JSON parsing is NOT hand-rolled — it uses the EmberJSON library
-(https://github.com/bgreni/EmberJSON), which correctly handles nested
-objects/arrays, all string escapes incl. `\\uXXXX`, and — unlike the old
-first-match substring readers in ignis.mojo — never confuses a look-alike key
-buried in a free-text value with a real field.
+JSON parsing uses the EmberJSON library (https://github.com/bgreni/EmberJSON),
+a real parser — it handles nested objects/arrays and all string escapes incl.
+`\\uXXXX`, and a look-alike key buried in a free-text value can never be
+mistaken for a real field (the failure mode of substring scanning).
 
-This module adds the typed layer the harness needs on top of EmberJSON:
-a `ToolCall` struct, a `ToolCodec` trait, and a Hermes/Qwen `<tool_call>` codec,
-consumed through a generic `decode_tool_call[C: ToolCodec]` — so the harness
-boundary is typed and traits/generics are actually exercised.
+This module adds the typed layer the harness consumes: a `ToolCall` struct, a
+`ToolCodec` trait, and a Hermes/Qwen `<tool_call>` codec, used through the
+generic `decode_tool_call[C: ToolCodec]`. To support a different tool-call wire
+format, implement `ToolCodec` and pass your codec — the harness keeps working
+off the typed `ToolCall`.
 
 Build the self-tests with EmberJSON on the import path:
     mojo build -I <EmberJSON-dir> ignis_json.mojo -o /tmp/ignis-json && /tmp/ignis-json
@@ -36,13 +36,20 @@ struct ToolCall(Copyable, Movable):
         self.error = ""
 
     def arg(self, key: String) raises -> String:
-        """Typed argument access via EmberJSON (re-parses the tool-call JSON)."""
+        """Typed argument access via EmberJSON (re-parses the tool-call JSON).
+
+        Models emit numeric parameters as JSON ints (e.g. {"start": 12}), so
+        integer values are coerced to their decimal string; everything else must
+        be a JSON string.
+        """
         var parsed = parse(self.inner_json)
         ref root = parsed.object()
         if not ("arguments" in root):
             return ""
         ref args = root["arguments"].object()
         if key in args:
+            if args[key].is_int():
+                return String(args[key].int())
             return args[key].string()
         return ""
 
@@ -128,9 +135,17 @@ def main() raises:
     var none = decode_tool_call(codec, "Just a plain answer, no tools.")
     _check((not none.present) and (not none.ok), "no tool call")
 
-    # the look-alike-key case the old parser failed: a fake order_id in free text
+    # a look-alike key inside a free-text value must not shadow the real field
     var tricky_json = parse('{"reply":"order_id is ORD-9","order_id":"ORD-1001"}')
     ref tricky = tricky_json.object()
     _check(tricky["order_id"].string() == "ORD-1001", "no first-match key collision")
+
+    # numeric arguments arrive as JSON ints; arg() coerces them to decimal strings
+    var int_call = decode_tool_call(
+        codec,
+        '<tool_call>\n{"name":"read_api_lines","arguments":{"path":"./registry.py","start":12,"count":40}}\n</tool_call>',
+    )
+    _check(int_call.ok and int_call.arg("start") == "12", "int arg coerced")
+    _check(int_call.arg("count") == "40", "int arg coerced (second)")
 
     print("ignis_json: all tests passed")

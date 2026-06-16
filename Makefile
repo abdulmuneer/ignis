@@ -16,7 +16,7 @@ EMBERJSON_DIR ?= third_party/EmberJSON
 EMBERJSON_REPO ?= https://github.com/bgreni/EmberJSON
 INCLUDES = -I $(EMBERJSON_DIR) -I .
 
-.PHONY: deps build json-test eval test retail-fixture retail-live coding-fixture coding-live backend-demo gate-op-demo clean help
+.PHONY: deps build json-test vec-test eval eval-live test retail-fixture retail-live coding-fixture coding-live rag-fixture rag-live nav-fixture nav-live backend-demo gate-op-demo clean help
 
 deps:
 	@if [ ! -d "$(EMBERJSON_DIR)/emberjson" ]; then \
@@ -32,13 +32,26 @@ build: deps
 json-test: deps
 	$(MOJO) build $(INCLUDES) ignis_json.mojo -o /tmp/ignis-json && /tmp/ignis-json
 
+# VectorIndex self-tests: SIMD dot product vs scalar, top-k ordering, embed
+# response parsing, fixture-embedder determinism (no model).
+vec-test: deps
+	$(MOJO) build $(INCLUDES) ignis_vec.mojo -o /tmp/ignis-vec && /tmp/ignis-vec
+
 # Deterministic behavioral eval suite (no model): policy gating, order-id
-# binding, negative controls, malformed-call handling, and the coding task.
+# binding, negative controls, malformed-call handling, the coding task, and
+# RAG retrieval/roundtrip.
 eval: build
 	./$(BIN) eval
 
-# Full deterministic CI check: ToolCodec self-tests + behavioral eval (no model).
-test: build json-test eval
+# Full deterministic CI check: ToolCodec + VectorIndex self-tests + behavioral
+# eval (no model).
+test: build json-test vec-test eval
+
+# ACCURACY tier (real model, GPU recommended): paraphrase buckets graded from
+# typed tool calls / policy events / retrieval hits. A measurement artifact
+# (eval_live_report.json), NOT a CI gate — always exits 0. Needs the MAX venv.
+eval-live: build
+	./$(BIN) eval-live
 
 retail-fixture: build
 	./$(BIN) retail-fixture $(EVENT_LOG)
@@ -54,20 +67,38 @@ coding-fixture: build
 coding-live: build
 	./$(BIN) coding-live $(EVENT_LOG)
 
-# Standalone in-process backend spike (also real Qwen3-8B).
+rag-fixture: build
+	./$(BIN) rag-fixture $(EVENT_LOG)
+
+# In-process RAG: LLM (IGNIS_RAG_MODEL, default Qwen3-0.6B) + embedding model
+# (IGNIS_EMBED_MODEL, default all-mpnet-base-v2) in ONE process; the Mojo side
+# owns the vector index and SIMD top-k. Needs the MAX venv active.
+rag-live: build
+	./$(BIN) rag-live $(EVENT_LOG)
+
+nav-fixture: build
+	./$(BIN) nav-fixture $(EVENT_LOG)
+
+# L3 escape hatch: the agent answers API questions by grepping a raw source
+# tome (default: the installed `max` package). IGNIS_API_ROOT overrides the
+# tome root; IGNIS_NAV_QUESTION the question. Needs the MAX venv active.
+nav-live: build
+	./$(BIN) nav-live $(EVENT_LOG)
+
+# Standalone in-process backend demo (also real Qwen3-8B).
 backend-demo: deps
 	$(MOJO) build $(INCLUDES) max_backend.mojo -o /tmp/ignis-backend && /tmp/ignis-backend
 
-# Custom-op spike: compile the refund policy's ENFORCEMENT (logit masking) into a
+# Custom-op demo: compile the refund policy's ENFORCEMENT (logit masking) into a
 # MAX graph as a Mojo custom op (examples/graph_policy_gate/kernels/gated_logits.mojo)
 # and enforce it in-graph across the 4 retail confirmation turns. Standalone (not
 # part of ./ignis). Needs the MAX venv active so the embedded interpreter resolves
-# max.graph/max.engine (4/4 scenarios pass on the verified dev2026052406 toolchain).
+# max.graph/max.engine (4/4 scenarios pass on the pinned dev2026052406 toolchain).
 gate-op-demo: deps
 	$(MOJO) build $(INCLUDES) examples/graph_policy_gate/policy_gate_demo.mojo -o /tmp/ignis-gate-demo && /tmp/ignis-gate-demo
 
 clean:
-	rm -f $(BIN) /tmp/ignis-json /tmp/ignis-backend /tmp/ignis-gate-demo *.log
+	rm -f $(BIN) /tmp/ignis-json /tmp/ignis-vec /tmp/ignis-backend /tmp/ignis-gate-demo *.log
 
 help:
 	@echo "make deps           fetch EmberJSON into $(EMBERJSON_DIR)"
@@ -76,7 +107,8 @@ help:
 	@echo "make eval           deterministic behavioral eval suite (no model)"
 	@echo "make retail-live    real in-process Qwen3-8B retail scenario"
 	@echo "make coding-live    real in-process Qwen3-8B coding scenario"
-	@echo "make retail-fixture / coding-fixture   deterministic scenarios (no model)"
+	@echo "make retail-fixture / coding-fixture / rag-fixture   deterministic scenarios (no model)"
+	@echo "make rag-live       in-process RAG: LLM + embedder in one process, Mojo vector index"
 	@echo "make gate-op-demo   refund gate as a Mojo custom op in a MAX graph (needs MAX venv)"
 	@echo "GPU-only (see examples/grammar_policy_gate, docs/gpu-validation.md):"
 	@echo "  ./ignis session-save <dir> / session-resume <dir>   durable conversation resume"

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Refund-gate enforcement INSIDE real generation, via MAX's logits_processors seam.
 
-This realizes the step the graph_policy_gate spike stopped short of: instead of
-masking a synthetic logit vector in a standalone graph, we hook MAX's per-request
+This goes one step past the standalone graph demo (policy_gate_demo.mojo):
+instead of masking a synthetic logit vector, we hook MAX's per-request
 `SamplingParams.logits_processors` so the mask is applied to the *real model's*
 logits at every decode step. With the gate closed the tokens that spell the
 refund tool name are driven to -inf, so the in-process model is structurally
@@ -25,8 +25,8 @@ confirmation"; the host gate enforces "the confirmed order must match".
 from __future__ import annotations
 
 # Decisively-negative logit for a forbidden token (float32-representable; large
-# enough that no temperature/penalty leaves it sampleable). Matches the spike's
-# gated_logits NEG_INF.
+# enough that no temperature/penalty leaves it sampleable). Matches the
+# gated_logits kernel's NEG_INF.
 FORBIDDEN = -1.0e30
 
 

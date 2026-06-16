@@ -2,20 +2,20 @@
 """Python graph wrapper for the `gated_logits` Mojo custom op.
 
 Builds a MAX graph whose single node is the registered `gated_logits` op,
-compiles it, and runs it in-process via InferenceSession. The Mojo spike
-(policy_gate_demo.mojo) drives this through std.python — same embedded-CPython
-bridge Ignis already uses for max_engine.py.
+compiles it, and runs it in-process via InferenceSession. The Mojo demo
+(policy_gate_demo.mojo) drives this through std.python — the same
+embedded-CPython bridge Ignis uses for max_engine.py.
 
 Boundary: enforce(logits, mask) -> list[float], computing logits+mask inside the
 compiled graph. The decision (what the mask is) is made by Ignis's host-side
 order-id gate; this graph performs the *enforcement*.
 
-VERIFIED on modular 26.4.0.dev2026052406 via `make gate-op-demo`. Two facts that
-differ from the MAX docs on this build: device tensors are `max.driver.Buffer`
-(there is no `max.driver.Tensor` here) created with `Buffer.from_numpy(arr)`, and
-`Model.execute(*buffers)` returns `list[Buffer]` read back with `.to_numpy()`.
-`session.load(graph)` works; `custom_extensions=[kernels]` is accepted on the
-`Graph` constructor.
+Toolchain notes (modular 26.4.0.dev2026052406, exercised via `make gate-op-demo`)
+— two facts that differ from the MAX docs on this build: device tensors are
+`max.driver.Buffer` (there is no `max.driver.Tensor` here) created with
+`Buffer.from_numpy(arr)`, and `Model.execute(*buffers)` returns `list[Buffer]`
+read back with `.to_numpy()`. `session.load(graph)` works;
+`custom_extensions=[kernels]` is accepted on the `Graph` constructor.
 """
 from __future__ import annotations
 
@@ -62,11 +62,11 @@ class GatedLogitsGraph:
         return out.to_numpy().astype(np.float32).tolist()
 
     def enforce_pair(self, l0, l1, m0, m1) -> str:
-        """Two-token convenience for the Mojo spike: returns the winning tool
+        """Two-token convenience for the Mojo demo: returns the winning tool
         token NAME after the mask is applied in-graph. Returning a str keeps the
-        Mojo boundary on the proven String(pyobj) path (PythonObject does not
-        convert directly to Int in this toolchain). Refund only wins on a strict
-        margin; a tie favors the always-allowed get_order_status."""
+        Mojo boundary on the String(pyobj) path (PythonObject does not convert
+        directly to Int in this toolchain). Refund only wins on a strict margin;
+        a tie favors the always-allowed get_order_status."""
         out = self.enforce([float(l0), float(l1)], [float(m0), float(m1)])
         return "issue_refund_quote" if out[1] > out[0] else "get_order_status"
 

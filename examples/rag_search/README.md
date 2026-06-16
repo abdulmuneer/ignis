@@ -1,14 +1,23 @@
 # RAG Search Tool Extension
 
+> **This is now a core feature.** In-process semantic RAG ships in the harness:
+> `./ignis rag-fixture` / `./ignis rag-live` run a documentation assistant whose
+> `search_docs` tool embeds the query with a real MAX embeddings pipeline
+> (`max_engine.EmbedEngine`, `PipelineTask.EMBEDDINGS_GENERATION`) **in the same
+> OS process as the LLM**, and ranks documents with a Mojo-owned SIMD vector
+> index (`ignis_vec.mojo`). This directory remains as the *extension-pattern
+> tutorial* it always was — the simplest way to add a read-only Python-backed
+> tool — and its keyword `search_backend.py` is still a valid minimal example.
+
 A documentation-assistant agent with a `search_docs(query)` tool that calls
 Python-side search through `std.python`. The key pattern: read-only tools that
 delegate to a Python companion module need no policy gate and no harness
 changes — only a new schema entry, an execution branch, and a fixture backend.
 
 The `search_backend.py` in this directory uses keyword matching for demo
-purposes. Replacing its `search()` body with real embeddings (sentence-
-transformers, `max.nn`, or any Python embedding library) upgrades the tool
-to semantic search without touching the Mojo side.
+purposes. The core implementation (`ignis_vec.mojo` + `EmbedEngine`) shows the
+full upgrade path: real embeddings in-process, with the index and similarity
+kernel owned by Mojo rather than delegated to Python.
 
 ## Extension points used
 

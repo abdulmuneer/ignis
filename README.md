@@ -107,6 +107,14 @@ trait Engine:
 - `FixtureBackend` returns deterministic canned output (explicitly a test double,
   not a claim to be the model) so `make test` is model-free.
 
+**Embedder trait (in-process RAG).** The same pattern covers a *second* MAX
+pipeline in the same process: `MaxEmbedder` reaches `max_engine.EmbedEngine`
+(MAX's `EMBEDDINGS_GENERATION` task through the same `PIPELINE_REGISTRY` seam),
+while Mojo owns the vector index and the SIMD cosine top-k kernel
+(`ignis_vec.mojo`). `FixtureEmbedder` produces deterministic vectors so
+retrieval behavior is CI-testable with no model. `rag-live` runs the LLM and
+the embedding model in one OS process — the `search_docs` tool never leaves it.
+
 **Data model.** The timeline is a real `List[SessionEntry]` (a struct — not
 parallel String columns). Core types: `IgnisCore` (session state), `SessionEntry`
 (`id`, `parent_id`, `kind`, `role`, `content`, `prompt_visible`, `replay_bytes`),
@@ -133,14 +141,36 @@ explicit, negation-guarded confirmation whose `order_id` matches the pending one
 yields `policy.approved` and execution. A bare "yes" (e.g. inside "yesterday")
 cannot approve, and confirming one order cannot approve another.
 
+**Context contract (L1/L2/L3).** The model-facing context is built as a cache
+hierarchy, and — because the harness owns a *literal* KV cache — the tiers obey
+one rule: **the resident prompt stays byte-stable; discovery arrives appended.**
+
+- **L1** — the short system prompt + tool schemas, resident every call. Stable
+  bytes mean MAX's prefix cache serves them after turn 1 (`cached_tokens`).
+- **L2** — curated capability specs (`get_capability_info`): hand-written,
+  gotcha-aware English fetched on demand as an appended **tool result** — never
+  a prompt or schema mutation, which would invalidate the KV prefix. Each fetch
+  is instrumented (`spec.fetched name=… chars=…`), so the event log carries the
+  data to promote a hot spec into L1 empirically.
+- **L3** — the escape hatch: a raw source tome mined with validated grep tools
+  (`examples/api_navigator`, `nav-live` greps the installed `max` package).
+  Instrumented as `nav.grep pattern=… matches=…`.
+
+Tool results are **consequence reports**, not echoes: `write_file` returns a
+measured line diff plus a MUST FIX parse triage computed from the file the
+write actually produced; `read_file` returns numbered, windowed lines.
+
 **Event contract.** Append-only, JSONL-style records. Families:
 
 - `session.*` — creation, entries appended, compaction, resume.
 - `turn.*` — turn boundaries.
 - `model.cache_report` — real `prompt_tokens` / `cached_tokens` /
   `generated_tokens`, `source=max_num_cached_tokens` (nothing fabricated).
-- `tool.*` — proposed, validated, approval_requested, finished, parse_error.
+- `tool.*` — proposed, validated, approval_requested, finished, parse_error,
+  diff_report (write consequences).
 - `policy.*` — denied, approved, confirmation_received.
+- `spec.fetched` / `nav.grep` / `nav.read` / `rag.search` — L2/L3 discovery
+  instrumentation (which tier served what, and what missed).
 - `telemetry.snapshot` — per-turn counters (cache-hit turns, replay records).
 
 ## Requirements
@@ -186,7 +216,14 @@ make retail-fixture  # retail scenario, FixtureBackend (no model)
 make retail-live     # real in-process Qwen/Qwen3-8B retail scenario
 make coding-fixture  # coding scenario, FixtureBackend (no model)
 make coding-live     # real in-process Qwen/Qwen3-8B coding scenario
+make rag-fixture     # RAG doc-search scenario, FixtureEmbedder (no model)
+make rag-live        # real LLM + embedding model in ONE process, Mojo vector index
+make nav-fixture     # L3 api-navigator scenario over the fixture tome (no model)
+make nav-live        # mine the installed `max` source with validated grep tools
+make eval-live       # ACCURACY tier: real model over paraphrase buckets, graded
+                     # from typed calls/events; report artifact, never a CI gate
 make json-test       # EmberJSON ToolCodec self-tests
+make vec-test        # VectorIndex self-tests (SIMD top-k, embed parsing)
 make backend-demo    # standalone in-process backend (real model)
 make gate-op-demo    # refund gate as a Mojo custom op compiled into a MAX graph
 ./ignis session-save <dir>     # hold a conversation; persist timeline + KV (GPU)
@@ -204,7 +241,15 @@ make test
 
 `make test` builds `ignis`, runs the EmberJSON `ToolCodec` self-tests, and runs
 the deterministic behavioral eval, asserting the runtime invariants
-(approval-gated refund, real cache report, non-destructive compaction).
+(approval-gated refund, real cache report, write-diff triage, validated tool
+arguments, non-destructive compaction).
+
+The deterministic eval grades the **harness** and gates CI. A second tier,
+`make eval-live`, grades the **agent**: the real model over paraphrase buckets
+(tool selection, gate discipline, retrieval grounding, spec fetching,
+off-script safety), scored programmatically from the typed tool calls and
+events — no LLM judge. It writes `eval_live_report.json` and always exits 0:
+model-dependent accuracy is a measurement, not a build gate.
 
 Real in-process inference (loads Qwen3-8B in this process; slow on CPU):
 
@@ -267,18 +312,24 @@ inside a live in-process Qwen3 via `SamplingParams.logits_processors` — the
 Mojo-native frontier, built and verified. A fourth,
 [examples/grammar_policy_gate/README.md](examples/grammar_policy_gate/README.md),
 makes that enforcement *airtight* by driving MAX's own llguidance grammar from the
-policy (GPU-only). Three more paste-in extension sketches (banking policy, RAG
-search tool, remote backend) live alongside them.
+policy (GPU-only). A fifth, [examples/api_navigator/README.md](examples/api_navigator/README.md),
+is the context hierarchy's L3 escape hatch: the agent answers API questions by
+grepping a raw source tome — live, the installed `max` package itself — through
+validated, read-only tools. Three more paste-in extension sketches (banking
+policy, RAG search tool, remote backend) live alongside them.
 
 ## Layout
 
 ```text
 ignis.mojo          in-process harness (timeline, Engine trait, policy, CLI)
-max_engine.py       in-process MAX inference core (PIPELINE_REGISTRY + generate_async)
+max_engine.py       in-process MAX inference core (PIPELINE_REGISTRY + generate_async,
+                    incl. EmbedEngine: the EMBEDDINGS_GENERATION pipeline)
 ignis_json.mojo     typed ToolCall + ToolCodec trait, backed by EmberJSON
+ignis_vec.mojo      Mojo-owned vector index: Embedder trait, SIMD cosine top-k
 max_backend.mojo    standalone in-process backend (real model)
-docs/extensions.md  how to add tools, policies, backends, and custom ops
+docs/extensions.md  how to add tools, policies, backends, specs, and custom ops
 examples/           retail_recovery, coding_agent (live in-process),
+                    api_navigator (L3: grep a raw source tome via validated tools),
                     graph_policy_gate (policy as a Mojo custom op + live logit enforcement),
                     grammar_policy_gate (airtight policy via MAX's llguidance grammar, GPU)
 ```
@@ -291,6 +342,20 @@ gate, and the append-only event log.
 
 ## Limitations
 
+- **Speculative decoding (standalone draft) is opt-in and measured net-slower
+  at this scale.** `IGNIS_DRAFT_MODEL=Qwen/Qwen3-0.6B` on a live run enables
+  MAX's standalone speculative decoding (draft proposes 2 tokens, the 8B target
+  verifies them in one pass; needs three Ignis-side patches to MAX 26.4, applied
+  automatically — see `_patch_speculative_support` in `max_engine.py`). On one
+  H100 it is a net slowdown: 141.6 tok/s vs the 165.7 tok/s baseline at the real
+  ~2.15-tokens/cycle acceptance, against a 212–306 tok/s synthetic-acceptance
+  ceiling — each verify cycle carries ~5.5 ms of host overhead in MAX's spec
+  pipeline, which exceeds what the cheap draft (540 tok/s alone) saves.
+  Reproduce with `scripts/bench_speculative.py`. Speculative mode keeps real
+  `num_cached_tokens` telemetry and prefix caching, but forfeits the tiered
+  disk-KV connector (incompatible connector requirements). MTP-proper
+  (DeepSeek-style multi-token-prediction heads) is registered in this build only
+  for DeepSeekV3-class checkpoints — out of reach on this hardware.
 - **Durable session resume (B1) — a real feature, validated on H100.** Not just the
   KV *primitive* (`scripts/verify_kv_warmstart.py` re-sends one prompt twice and
   hits disk on run 2), but a conversation **resumed across process death**:
