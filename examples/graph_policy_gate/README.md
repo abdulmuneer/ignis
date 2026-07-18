@@ -6,8 +6,8 @@
 >    across all four retail scenarios (`GATE_OP_DEMO_OK`).
 > 2. **In the real sampler** — `verify_live_gate.py`: the same op (and a numpy
 >    equivalent) runs inside a live in-process **Qwen3** generation via
->    `SamplingParams.logits_processors`, making the refund tool name unformable
->    when the gate is closed (`LIVE_GATE_OK`). See
+>    `SamplingParams.logits_processors`, suppressing the known refund-name
+>    tokenizations when the gate is closed (`LIVE_GATE_OK`). See
 >    [Wired into the model's real sampler](#wired-into-the-models-real-sampler).
 >
 > On Mojo `1.0.0b2.dev2026052406` / modular `26.4.0.dev2026052406`. The documented
@@ -31,10 +31,12 @@ out[i] = logits[i] + mask[i]      # elementwise, executed by a compiled MAX grap
 
 The host computes `mask` from the exact refund gate (0.0 to allow a tool token,
 −1e30 to forbid it). Applying that mask in-graph drives the refund-tool token's
-logit to −∞, so the model is **structurally unable** to select it until the gate
-opens. This is the constrained-decoding mechanism in miniature, on a genuine
+logit to −∞, so that targeted token cannot be selected until the gate opens.
+This is a constrained-decoding building block in miniature, on a genuine
 custom op — the policy is enforced *during token selection by a graph node*, not
-checked *after* generation in host code.
+checked *after* generation in host code. In the live tokenizer this remains
+defense in depth: byte-equivalent spellings can have other tokenizations, so the
+host validator remains authoritative.
 
 ## Does this need `fn`? (No — and why that matters)
 
@@ -73,7 +75,7 @@ have is the right one for this.
 | [gate_graph.py](gate_graph.py) | Python: builds the `Graph`, compiles the op in, runs it with `InferenceSession`. Exposes `enforce()` / `enforce_pair()`. |
 | [policy_gate_demo.mojo](policy_gate_demo.mojo) | Standalone Mojo spike (like `max_backend.mojo`): replays the 4 retail confirmation turns, enforcing each in-graph, asserts PASS/FAIL. |
 | [refund_logits_processor.py](refund_logits_processor.py) | The live-sampler enforcers: `RefundSuppressor` (numpy) and `GatedOpRefundSuppressor` (the `gated_logits` op on the live logits buffer), plus the token-id derivation. |
-| [verify_live_gate.py](verify_live_gate.py) | Loads a real in-process Qwen3 and proves the refund tool is reachable gate-open / unformable gate-closed via both enforcers (`LIVE_GATE_OK`). |
+| [verify_live_gate.py](verify_live_gate.py) | Loads a real in-process Qwen3 and proves known refund-name tokenizations are reachable gate-open / suppressed gate-closed via both enforcers (`LIVE_GATE_OK`). |
 | `../../max_engine.py` | Threads `suppress_refund` → `SamplingParams.logits_processors` (additive; default path unchanged). |
 
 ## Run

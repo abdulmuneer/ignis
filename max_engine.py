@@ -25,9 +25,12 @@ and the timeline live in the Mojo control plane (see ignis_json.mojo / the harne
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import os
 import sys
+import threading
 
 from max.driver import DeviceSpec
 from max.nn.kv_cache.cache_params import KVConnectorType
@@ -45,11 +48,145 @@ from max.pipelines.modeling.types import (
 )
 
 
+def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        while chunk := stream.read(8 * 1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _weight_identity(path: os.PathLike[str] | str) -> dict[str, object]:
+    """Return content identity for weight bytes, regardless of path shape."""
+    declared = os.path.abspath(os.fspath(path))
+    resolved = os.path.realpath(declared)
+    stat = os.stat(resolved)
+    # Snapshot-looking paths are not proof of immutability: a local directory
+    # can use the same spelling. Size/mtime are also insufficient. Hash the
+    # actual bytes so same-sized replacement weights always invalidate KV.
+    return {
+        "declared_path": declared,
+        "path": resolved,
+        "size": stat.st_size,
+        "sha256": _file_sha256(resolved),
+    }
+
+
+def _tokenizer_identity(delegate) -> dict[str, object]:
+    """Hash tokenizer vocabulary/content, not just its mutable display name."""
+    backend = getattr(delegate, "backend_tokenizer", None)
+    if backend is not None and callable(getattr(backend, "to_str", None)):
+        serialized = backend.to_str()
+        vocabulary_digest = hashlib.sha256(serialized.encode()).hexdigest()
+        vocabulary_source = "backend_tokenizer"
+    else:
+        get_vocab = getattr(delegate, "get_vocab", None)
+        if not callable(get_vocab):
+            raise RuntimeError("cannot establish tokenizer vocabulary identity")
+        vocabulary = get_vocab()
+        encoded_vocab = json.dumps(
+            vocabulary, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode()
+        vocabulary_digest = hashlib.sha256(encoded_vocab).hexdigest()
+        vocabulary_source = "get_vocab"
+
+    # These are small semantic maps. `default=str` handles AddedToken objects
+    # while retaining their textual/special-token identity deterministically.
+    semantic_config = {
+        "special_tokens_map": getattr(delegate, "special_tokens_map", {}),
+        "init_kwargs": getattr(delegate, "init_kwargs", {}),
+    }
+    config_bytes = json.dumps(
+        semantic_config,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    ).encode()
+    return {
+        "class": type(delegate).__qualname__,
+        "name": str(getattr(delegate, "name_or_path", "")),
+        "chat_template": str(getattr(delegate, "chat_template", "")),
+        "vocabulary_source": vocabulary_source,
+        "vocabulary_sha256": vocabulary_digest,
+        "semantic_config_sha256": hashlib.sha256(config_bytes).hexdigest(),
+    }
+
+
+class _PersistentAsyncRunner:
+    """Reuse one asyncio loop for a synchronous, owner-thread adapter.
+
+    `std.python` calls this module synchronously from one Mojo thread.  Keeping
+    the loop on that same thread avoids both `asyncio.run()`'s per-request loop
+    construction and moving MAX objects across threads.  Cross-thread use fails
+    explicitly instead of racing a pipeline whose thread-safety is unspecified.
+    """
+
+    def __init__(self, owner: str) -> None:
+        self._owner = owner
+        self._owner_thread = threading.get_ident()
+        self._runner = asyncio.Runner()
+        self._lock = threading.RLock()
+        self._closed = False
+
+    def run(self, awaitable):
+        if threading.get_ident() != self._owner_thread:
+            close = getattr(awaitable, "close", None)
+            if close is not None:
+                close()
+            raise RuntimeError(
+                f"{self._owner} async runner must be used from the thread that "
+                "created the MAX pipeline"
+            )
+        with self._lock:
+            if self._closed:
+                close = getattr(awaitable, "close", None)
+                if close is not None:
+                    close()
+                raise RuntimeError(f"{self._owner} async runner is closed")
+            return self._runner.run(awaitable)
+
+    def close(self) -> None:
+        if threading.get_ident() != self._owner_thread:
+            raise RuntimeError(
+                f"{self._owner} async runner must be closed from its owner thread"
+            )
+        with self._lock:
+            if not self._closed:
+                self._runner.close()
+                self._closed = True
+
+
+class _SpeculativePatchCompatibilityError(RuntimeError):
+    """The installed MAX source is neither a known-broken nor known-patched form."""
+
+
+_SPECULATIVE_PATCH_REPORT: dict[str, str] | None = None
+
+
+def _known_source_replacement(
+    source: str, old: str, new: str, label: str
+) -> tuple[str, str]:
+    """Return a replacement plus status, failing on unrecognized source drift."""
+    old_count = source.count(old)
+    new_count = source.count(new)
+    if old_count == 1 and new_count == 0:
+        return source.replace(old, new, 1), "patched"
+    if old_count == 0 and new_count == 1:
+        return source, "already_fixed"
+    raise _SpeculativePatchCompatibilityError(
+        f"MAX compatibility check failed for {label}: expected exactly one "
+        "known-broken or one known-fixed source fragment; refusing to monkey-patch "
+        "an unrecognized runtime"
+    )
+
+
 def _patch_speculative_support() -> None:
     """Backport three fixes the pinned build needs for standalone speculative
     decoding (draft proposes k tokens, target verifies them in one pass). Each
-    patch is a no-op if the installed source no longer matches (i.e. fixed
-    upstream). Details in docs/upstream-findings.md.
+    patch recognizes one known-broken and one known-fixed source shape. Any
+    other source fails loudly before mutation; speculative decoding must never
+    run on a partially compatible runtime. Details in docs/upstream-findings.md.
 
     1. distributed_logits_postprocess: `Dim + TensorValue` TypeError when the
        target graph is built with VARIABLE return_n_logits (fixed upstream
@@ -62,68 +199,121 @@ def _patch_speculative_support() -> None:
        draft_attention_dispatch_metadata from KVCacheInputsPerDevice, leaving
        the next draft step one graph input short.
     """
+    global _SPECULATIVE_PATCH_REPORT
+    if _SPECULATIVE_PATCH_REPORT is not None:
+        return
+
     import inspect
     import textwrap
 
     from max.nn.transformer import distributed_transformer as dt
 
-    src = inspect.getsource(dt.distributed_logits_postprocess)
-    bad = "last_indices[0].shape[0] + return_n_logits[0],"
-    if bad in src:
-        fixed = src.replace(
-            bad, "TensorValue(last_indices[0].shape[0]) + return_n_logits[0],"
-        )
-        exec(compile(fixed, dt.__file__ + " (ignis patch)", "exec"), dt.__dict__)
+    dt_src = inspect.getsource(dt.distributed_logits_postprocess)
+    dt_fixed, dt_status = _known_source_replacement(
+        dt_src,
+        "last_indices[0].shape[0] + return_n_logits[0],",
+        "TensorValue(last_indices[0].shape[0]) + return_n_logits[0],",
+        "distributed_logits_postprocess",
+    )
+    dt_code = None
+    if dt_status == "patched":
+        dt_code = compile(dt_fixed, dt.__file__ + " (ignis patch)", "exec")
 
     from max.pipelines.lib.speculative_decoding import base as spec_base
 
-    src = textwrap.dedent(
+    spec_src = textwrap.dedent(
         inspect.getsource(spec_base.SpeculativeDecodingPipelineBase.__init__)
     )
-    anchor = "draft_weight_paths = draft_config.resolved_weight_paths()"
-    if anchor in src and "pipeline_config=self.pipeline_config," in src.split(anchor, 1)[1]:
-        head, tail = src.split(anchor, 1)
+    spec_anchor = "draft_weight_paths = draft_config.resolved_weight_paths()"
+    spec_old = "pipeline_config=self.pipeline_config,"
+    spec_fixed_marker = "pipeline_config=_draft_view,"
+    if spec_src.count(spec_anchor) != 1:
+        raise _SpeculativePatchCompatibilityError(
+            "MAX compatibility check failed for speculative draft construction: "
+            "draft_weight_paths anchor changed"
+        )
+    spec_head, spec_tail = spec_src.split(spec_anchor, 1)
+    spec_code = None
+    spec_old_count = spec_tail.count(spec_old)
+    spec_fixed_count = spec_src.count(spec_fixed_marker)
+    if spec_old_count == 1 and spec_fixed_count == 0:
         inject = (
-            anchor
+            spec_anchor
             + "\n    import copy as _copy"
             + "\n    _draft_view = _copy.copy(self.pipeline_config)"
             + "\n    _draft_view.models = self.pipeline_config.models.with_override("
             + "'main', config=draft_config)\n"
         )
-        tail = tail.replace(
-            "pipeline_config=self.pipeline_config,", "pipeline_config=_draft_view,", 1
+        spec_tail = spec_tail.replace(spec_old, spec_fixed_marker, 1)
+        spec_code = compile(
+            "from __future__ import annotations\n"
+            + spec_head
+            + inject
+            + spec_tail,
+            spec_base.__file__ + " (ignis patch)",
+            "exec",
         )
-        ns = dict(spec_base.__dict__)
-        exec(
-            compile(
-                "from __future__ import annotations\n" + head + inject + tail,
-                spec_base.__file__ + " (ignis patch)",
-                "exec",
-            ),
-            ns,
+        spec_status = "patched"
+    elif spec_old_count == 0 and spec_fixed_count == 1:
+        spec_status = "already_fixed"
+    else:
+        raise _SpeculativePatchCompatibilityError(
+            "MAX compatibility check failed for speculative draft construction: "
+            "runtime is neither the known-broken nor Ignis-patched form"
         )
-        spec_base.SpeculativeDecodingPipelineBase.__init__ = ns["__init__"]
 
     from max.pipelines.kv_cache.paged_kv_cache import increment_cache_lengths as icl
 
-    src = inspect.getsource(icl._execute_ragged_increment_cache_lengths_graph)
-    anchor = "kv_scales=kv_scales[gidx],"
-    if anchor in src and "draft_attention_dispatch_metadata=" not in src:
-        fixed = src.replace(
-            anchor,
-            anchor
+    icl_src = inspect.getsource(icl._execute_ragged_increment_cache_lengths_graph)
+    icl_anchor = "kv_scales=kv_scales[gidx],"
+    icl_fixed_marker = (
+        "draft_attention_dispatch_metadata="
+        "all_inputs[gidx].draft_attention_dispatch_metadata,"
+    )
+    if icl_src.count(icl_anchor) != 1:
+        raise _SpeculativePatchCompatibilityError(
+            "MAX compatibility check failed for speculative cache-length update: "
+            "kv_scales anchor changed"
+        )
+    icl_code = None
+    if "draft_attention_dispatch_metadata=" not in icl_src:
+        icl_fixed = icl_src.replace(
+            icl_anchor,
+            icl_anchor
             + "\n                    draft_attention_dispatch_metadata="
             + "all_inputs[gidx].draft_attention_dispatch_metadata,",
             1,
         )
-        exec(
-            compile(
-                "from __future__ import annotations\n" + fixed,
-                icl.__file__ + " (ignis patch)",
-                "exec",
-            ),
-            icl.__dict__,
+        icl_code = compile(
+            "from __future__ import annotations\n" + icl_fixed,
+            icl.__file__ + " (ignis patch)",
+            "exec",
         )
+        icl_status = "patched"
+    elif icl_fixed_marker in icl_src:
+        icl_status = "already_fixed"
+    else:
+        raise _SpeculativePatchCompatibilityError(
+            "MAX compatibility check failed for speculative cache-length update: "
+            "unrecognized draft metadata wiring"
+        )
+
+    # All three source forms are compatible and all replacement code compiled;
+    # only now mutate the imported MAX modules.
+    if dt_code is not None:
+        exec(dt_code, dt.__dict__)
+    if spec_code is not None:
+        spec_ns = dict(spec_base.__dict__)
+        exec(spec_code, spec_ns)
+        spec_base.SpeculativeDecodingPipelineBase.__init__ = spec_ns["__init__"]
+    if icl_code is not None:
+        exec(icl_code, icl.__dict__)
+
+    _SPECULATIVE_PATCH_REPORT = {
+        "distributed_logits_postprocess": dt_status,
+        "draft_pipeline_config": spec_status,
+        "increment_cache_lengths": icl_status,
+    }
 
 
 class MaxEngine:
@@ -142,13 +332,15 @@ class MaxEngine:
         draft_model: str | None = None,
         num_speculative_tokens: int = 2,
     ) -> None:
+        self.device = device
+        self.kv_offload_requested = bool(kv_offload_dir)
         device_spec = DeviceSpec.cpu() if device == "cpu" else DeviceSpec.accelerator()
         # KV cache config. Baseline: in-process prefix reuse, reported per call as
         # num_cached_tokens. When kv_offload_dir is set AND we are on an
         # accelerator, switch on MAX's *tiered* connector (device -> host -> disk):
         # prefix blocks are written through to disk and survive the process, so a
-        # later process resuming the same session skips prefill on the shared
-        # prefix. The connector offloads *device* memory, so it needs a GPU; on
+        # later process resuming the same session skips prefill for restored
+        # full cache pages. The connector offloads *device* memory, so it needs a GPU; on
         # CPU the cache is already on host and MAX raises "Unable to allocate
         # host offload buffer for already-on-CPU buffers". Gate on device and fall
         # back (never crash) to the in-process prefix cache on CPU.
@@ -241,9 +433,57 @@ class MaxEngine:
             )
         else:
             self.config = PipelineConfig(models=ModelManifest({"main": model_config}))
+        self._main_model_config = model_config
+        self._draft_model_config = draft_config if draft_model else None
         self.tokenizer, self.pipeline = PIPELINE_REGISTRY.retrieve(self.config)
         self.model_path = model_path
         self.draft_model = draft_model
+        self.prefix_caching_enabled = bool(
+            enable_prefix_caching or self.kv_offload_dir
+        )
+        self._request_count = 0
+        self._async_runner = _PersistentAsyncRunner("MaxEngine")
+
+    def runtime_fingerprint(self) -> str:
+        """Stable identity for session/KV compatibility checks.
+
+        Every resolved weight file is content-hashed, including Hugging Face
+        snapshot paths. The tokenizer's serialized vocabulary and semantic
+        configuration are hashed as well.
+        Failure to establish either identity fails closed: durable KV must never
+        resume against merely plausible model bytes.
+        """
+        delegate = self.tokenizer.delegate
+        weights: list[dict[str, object]] = []
+        configs = [("main", self._main_model_config)]
+        draft_config = getattr(self, "_draft_model_config", None)
+        if draft_config is not None:
+            configs.append(("draft", draft_config))
+        for role, config in configs:
+            paths = list(config.resolved_weight_paths())
+            if not paths:
+                raise RuntimeError(f"cannot establish {role} model weight identity")
+            for path in paths:
+                weights.append({"role": role, **_weight_identity(path)})
+        record = {
+            "model_path": self.model_path,
+            "draft_model": self.draft_model or "",
+            "weights": sorted(
+                weights,
+                key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")),
+            ),
+            "tokenizer": _tokenizer_identity(delegate),
+            "device": self.device,
+            "quantization_encoding": str(
+                getattr(self._main_model_config, "quantization_encoding", "")
+            ),
+        }
+        encoded = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+        return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+    def close(self) -> None:
+        """Release the persistent asyncio loop from its owner thread."""
+        self._async_runner.close()
 
     def _encode_prompt(self, messages, tools=None):
         """Render the chat template (with tool schemas, if any) and tokenize — ONCE.
@@ -257,6 +497,23 @@ class MaxEngine:
             list(messages), tools=tools, tokenize=False, add_generation_prompt=True
         )
         return self.tokenizer.delegate(rendered)["input_ids"]
+
+    def prefix_token_count(self, messages_json: str, tools_json: str = "") -> int:
+        """Token count of a completed timeline prefix, without a new turn.
+
+        Session checkpoints use this after appending the exact assistant bytes.
+        Rounding the result down to MAX's page size gives the coverage threshold
+        a fresh process must meet before claiming every cacheable full page is warm.
+        """
+        messages = json.loads(messages_json)
+        tools = json.loads(tools_json) if tools_json else None
+        rendered = self.tokenizer.delegate.apply_chat_template(
+            list(messages),
+            tools=tools,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        return len(self.tokenizer.delegate(rendered)["input_ids"])
 
     def _build_request(
         self, prompt_ids, messages, max_new_tokens: int, tools=None, logits_processors=None
@@ -295,68 +552,184 @@ class MaxEngine:
             sampling_params=sampling,
         )
 
+    def _flush_kv_cache(self) -> dict:
+        """Flush configured tiered KV state and return an observable outcome."""
+        diagnostic = {
+            "attempted": False,
+            "ok": True,
+            "status": "not_configured",
+            "error_type": "",
+            "error_message": "",
+        }
+        if not self.kv_offload_dir:
+            return diagnostic
+
+        diagnostic["attempted"] = True
+        try:
+            for replica in self.pipeline._kv_manager._replica:
+                bm = replica.block_manager
+                conn = bm.connector
+                prev_sync = getattr(conn, "_synchronous_d2h_copy_mode", False)
+                conn._synchronous_d2h_copy_mode = True
+                try:
+                    bm.offload()
+                finally:
+                    conn._synchronous_d2h_copy_mode = prev_sync
+                conn.sync()
+                conn._disk_tier.wait_for_writes()
+                conn._disk_tier._save_metadata()
+        except Exception as exc:
+            diagnostic.update(
+                ok=False,
+                status="failed",
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+            )
+            logging.getLogger(__name__).exception("kv flush failed")
+        else:
+            diagnostic["status"] = "flushed"
+        return diagnostic
+
+    def _cache_provenance(self, cached: int, request_index: int) -> dict:
+        """Describe what `num_cached_tokens` can and cannot prove."""
+        first_request = request_index == 1
+        disk_configured = bool(self.kv_offload_dir)
+        cache_hit = cached > 0
+        disk_resume_evidence = cache_hit and first_request and disk_configured
+        if not cache_hit:
+            reuse_evidence = "none"
+            cache_source = "none"
+        elif disk_resume_evidence:
+            # A newly created engine has no process-local prefix history. With a
+            # tiered connector configured, a first-request hit is evidence of a
+            # restored disk prefix. MAX does not expose the serving tier itself.
+            reuse_evidence = "configured_disk_resume"
+            cache_source = "disk"
+        elif disk_configured:
+            reuse_evidence = "memory_or_tiered_disk"
+            cache_source = "memory_or_disk"
+        elif self.prefix_caching_enabled:
+            reuse_evidence = "process_memory"
+            cache_source = "memory"
+        else:
+            reuse_evidence = "runtime_reported_unknown"
+            cache_source = "unknown"
+        return {
+            "engine_request_index": request_index,
+            "first_engine_request": first_request,
+            "cache_hit": cache_hit,
+            "cache_source": cache_source,
+            "reuse_evidence": reuse_evidence,
+            "disk_resume_evidence": disk_resume_evidence,
+            "prefix_caching_enabled": self.prefix_caching_enabled,
+            "kv_offload_requested": self.kv_offload_requested,
+            "tiered_disk_configured": disk_configured,
+        }
+
     async def _generate_async(
-        self, messages, max_new_tokens: int, tools=None, stop_marker=None, logits_processors=None
+        self,
+        messages,
+        max_new_tokens: int,
+        prompt_tools=None,
+        request_tools=None,
+        stop_marker=None,
+        logits_processors=None,
+        request_index: int = 1,
+        allow_tools: bool = True,
     ) -> dict:
         # Render + tokenize ONCE; reuse the ids as the prompt and the metric.
         try:
-            prompt_ids = self._encode_prompt(messages, tools)
+            prompt_ids = self._encode_prompt(messages, prompt_tools)
             prompt_tokens = len(prompt_ids)
-        except Exception:
+            prompt_encoding = {
+                "status": "pretokenized",
+                "request_path": "token_ids",
+                "error_type": "",
+                "error_message": "",
+            }
+        except Exception as exc:
             prompt_ids, prompt_tokens = None, -1  # -1 (never 0) flags "unmeasured"
+            prompt_encoding = {
+                "status": "fallback",
+                "request_path": "messages",
+                "error_type": type(exc).__name__,
+                "error_message": str(exc),
+            }
+            logging.getLogger(__name__).exception(
+                "prompt pre-encoding failed; falling back to message request"
+            )
         request = self._build_request(
-            prompt_ids, messages, max_new_tokens, tools, logits_processors
+            prompt_ids, messages, max_new_tokens, request_tools, logits_processors
         )
         text = ""
         generated = 0
         cached = 0
-        async for outputs in self.pipeline.generate_async(request):
-            output = outputs[0]
-            # num_cached_tokens is a per-request prefill property; take the max
-            # across streamed chunks defensively (it should be constant).
-            cached = max(cached, int(getattr(output, "num_cached_tokens", 0) or 0))
-            generated += len(output.tokens)
-            text += self.tokenizer.delegate.decode(
-                output.tokens, skip_special_tokens=True
+        stream = self.pipeline.generate_async(request)
+        try:
+            async for outputs in stream:
+                output = outputs[0]
+                # num_cached_tokens is a per-request prefill property; take the max
+                # across streamed chunks defensively (it should be constant).
+                cached = max(cached, int(getattr(output, "num_cached_tokens", 0) or 0))
+                generated += len(output.tokens)
+                text += self.tokenizer.delegate.decode(
+                    output.tokens, skip_special_tokens=True
+                )
+                # Stop as soon as the tool call is closed. We break AFTER the tag is
+                # in `text`, so the closing </tool_call> is preserved and the harness
+                # still sees a terminated call — and we avoid generating to
+                # max_new_tokens. Done harness-side rather than via a sampler stop
+                # string, which would strip the tag and break parsing.
+                if stop_marker and stop_marker in text:
+                    break
+        finally:
+            # `asyncio.run()` used to close outstanding async generators when it
+            # destroyed the loop. The loop now persists, so close an early-stopped
+            # stream explicitly rather than retaining request/device resources.
+            aclose = getattr(stream, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        # Post-generation flush: the pipeline calls offload() at the START of
+        # each step using the previous step's committed blocks. Short sessions
+        # need this explicit flush; its success/failure is part of the result.
+        kv_flush = self._flush_kv_cache()
+        cache_provenance = self._cache_provenance(cached, request_index)
+        diagnostics = []
+        if prompt_encoding["status"] == "fallback":
+            diagnostics.append(
+                "prompt_encoding_fallback="
+                + prompt_encoding["error_type"]
+                + ":"
+                + prompt_encoding["error_message"]
             )
-            # Stop as soon as the tool call is closed. We break AFTER the tag is
-            # in `text`, so the closing </tool_call> is preserved and the harness
-            # still sees a terminated call — and we avoid generating to
-            # max_new_tokens. Done harness-side rather than via a sampler stop
-            # string, which would strip the tag and break parsing.
-            if stop_marker and stop_marker in text:
-                break
-        if self.kv_offload_dir:
-            # Post-generation flush: the pipeline calls offload() at the
-            # START of each step using the PREVIOUS step's committed blocks.
-            # A short session whose full generation fits in one batch step
-            # never triggers a subsequent offload(), so committed blocks are
-            # dropped on exit. Fix:
-            #   1. Force synchronous d2h so the CUDA event is signaled before
-            #      offload() returns (otherwise sync() sees is_ready()=False).
-            #   2. Call sync() to process _pending_disk_writes and submit to
-            #      the disk write thread pool.
-            #   3. wait_for_writes() drains the pool, then _save_metadata()
-            #      updates the index so the next process can find the blocks.
-            try:
-                for replica in self.pipeline._kv_manager._replica:
-                    bm = replica.block_manager
-                    conn = bm.connector
-                    prev_sync = getattr(conn, "_synchronous_d2h_copy_mode", False)
-                    conn._synchronous_d2h_copy_mode = True
-                    bm.offload()
-                    conn._synchronous_d2h_copy_mode = prev_sync
-                    conn.sync()
-                    conn._disk_tier.wait_for_writes()
-                    conn._disk_tier._save_metadata()
-            except Exception as exc:
-                import logging
-                logging.getLogger(__name__).warning("kv flush failed: %s", exc)
+        if kv_flush["status"] == "failed":
+            diagnostics.append(
+                "kv_flush_failed="
+                + kv_flush["error_type"]
+                + ":"
+                + kv_flush["error_message"]
+            )
         return {
             "text": text,
             "prompt_tokens": prompt_tokens,
             "cached_tokens": cached,
             "generated_tokens": generated,
+            # Flat compatibility fields keep the Mojo adapter simple; the
+            # structured objects below retain the full evidence and errors.
+            "cache_source": cache_provenance["cache_source"],
+            "kv_flush_status": kv_flush["status"],
+            "diagnostic": "; ".join(diagnostics),
+            "prompt_encoding": prompt_encoding,
+            "cache_provenance": cache_provenance,
+            "kv_flush": kv_flush,
+            "tool_policy": {
+                "allow_tools": allow_tools,
+                "schemas_supplied": bool(prompt_tools),
+                "schemas_preserved_in_prompt": bool(prompt_tools)
+                and prompt_ids is not None,
+                "request_tool_metadata": bool(request_tools)
+                and prompt_ids is None,
+            },
         }
 
     def _get_refund_suppressor(self):
@@ -390,22 +763,30 @@ class MaxEngine:
         tools_json: str = "",
         max_new_tokens: int = 192,
         suppress_refund: bool = False,
+        allow_tools: bool = True,
     ) -> str:
         """String-in/string-out boundary for the Mojo control plane.
 
         messages_json: JSON array of {"role","content"} (timeline owned by Mojo).
         tools_json:    JSON array of OpenAI function schemas, or "" for no tools.
         suppress_refund: when True, attach the refund-gate logits processor so the
-        model is structurally unable to name `issue_refund_quote` (the gate-closed
-        path). The order-id binding still lives in the host gate.
+        known `issue_refund_quote` tokenizations are suppressed (the gate-closed
+        path). This is defense in depth; exact-name and order-id checks remain in
+        the authoritative host gate.
+        allow_tools: when False, keep schemas in the pretokenized prompt (preserving
+        its cache prefix) but omit request-level tool metadata. The caller must also
+        include a persisted answer-only instruction until MAX exposes a validated
+        native `tool_choice=none` control for this low-level request path.
         Returns compact JSON: {"text", "prompt_tokens", "cached_tokens",
-        "generated_tokens"}. The model's raw text (incl. any <tool_call>) is
-        returned verbatim; the harness parses it with EmberJSON.
+        "generated_tokens", plus diagnostics/provenance}. The model's raw text
+        (incl. any <tool_call>) is returned verbatim; the harness parses it with
+        EmberJSON.
         """
         messages = json.loads(messages_json)
         tools = json.loads(tools_json) if tools_json else None
+        request_tools = tools if allow_tools else None
         # Early-stop the tool-call request once the closing tag is emitted.
-        stop_marker = "</tool_call>" if tools else None
+        stop_marker = "</tool_call>" if tools and allow_tools else None
         logits_processors = [self._get_refund_suppressor()] if suppress_refund else None
         if suppress_refund and self.draft_model:
             import logging
@@ -415,9 +796,17 @@ class MaxEngine:
                 "the speculative sampler has not been verified to apply "
                 "logits_processors; rely on the host-side gate."
             )
-        result = asyncio.run(
+        self._request_count += 1
+        result = self._async_runner.run(
             self._generate_async(
-                list(messages), max_new_tokens, tools, stop_marker, logits_processors
+                list(messages),
+                max_new_tokens,
+                prompt_tools=tools,
+                request_tools=request_tools,
+                stop_marker=stop_marker,
+                logits_processors=logits_processors,
+                request_index=self._request_count,
+                allow_tools=allow_tools,
             )
         )
         return json.dumps(result, separators=(",", ":"))
@@ -455,6 +844,11 @@ class EmbedEngine:
             config, task=PipelineTask.EMBEDDINGS_GENERATION
         )
         self.model_path = model_path
+        self._async_runner = _PersistentAsyncRunner("EmbedEngine")
+
+    def close(self) -> None:
+        """Release the persistent asyncio loop from its owner thread."""
+        self._async_runner.close()
 
     async def _embed_async(self, texts: list[str]):
         batch = {}
@@ -466,6 +860,59 @@ class EmbedEngine:
         outputs = self.pipeline.execute(EmbeddingsGenerationInputs(batches=[batch]))
         return [outputs[request_id].embeddings for request_id in batch]
 
+    def embed_batch(self, texts: list[str]):
+        """Return one C-contiguous, normalized float32 matrix for a real batch.
+
+        This is the preferred Python-object boundary: NumPy exposes the buffer
+        protocol, so a consumer that understands Python buffers can read the
+        matrix without decimal JSON serialization or per-component boxing.
+        """
+        import numpy as np
+
+        if not texts:
+            raise ValueError("embedding batch must contain at least one text")
+        vectors = self._async_runner.run(self._embed_async(list(texts)))
+        matrix = np.stack(vectors).astype("float32", copy=False)
+        if matrix.ndim != 2:
+            raise ValueError(
+                f"embedding pipeline returned rank {matrix.ndim}; expected rank 2"
+            )
+        norms = np.linalg.norm(matrix, axis=-1, keepdims=True)
+        matrix = matrix / np.maximum(norms, 1e-12)
+        return np.ascontiguousarray(matrix, dtype="float32")
+
+    def embed_array(self, texts_json: str):
+        """JSON-in / NumPy-array-out batch API for `std.python` consumers."""
+        texts = json.loads(texts_json)
+        return self.embed_batch(list(texts))
+
+    def embed_buffer(self, texts_json: str) -> dict:
+        """Return shape/dtype metadata plus a zero-copy Python buffer view.
+
+        The memoryview retains the NumPy exporter. Mojo's current adapter can
+        keep using `embed_raw`; a future buffer-aware bridge can consume this
+        method without changing MAX execution or normalization.
+        """
+        matrix = self.embed_array(texts_json)
+        return {
+            "dim": int(matrix.shape[1]),
+            "count": int(matrix.shape[0]),
+            "dtype": matrix.dtype.str,
+            "buffer": memoryview(matrix),
+        }
+
+    def embed_raw_full_precision(self, texts_json: str) -> str:
+        """Batch JSON compatibility path without six-decimal quantization."""
+        matrix = self.embed_array(texts_json)
+        return json.dumps(
+            {
+                "dim": int(matrix.shape[1]),
+                "count": int(matrix.shape[0]),
+                "vectors": matrix.tolist(),
+            },
+            separators=(",", ":"),
+        )
+
     def embed_raw(self, texts_json: str) -> str:
         """String-in/string-out boundary for the Mojo control plane.
 
@@ -474,13 +921,7 @@ class EmbedEngine:
         Vectors are L2-normalized here (MAX's pooled embeddings are NOT unit
         vectors), so the Mojo side's SIMD dot product is cosine similarity.
         """
-        import numpy as np
-
-        texts = json.loads(texts_json)
-        vectors = asyncio.run(self._embed_async(list(texts)))
-        matrix = np.stack(vectors).astype("float32")
-        norms = np.linalg.norm(matrix, axis=-1, keepdims=True)
-        matrix = matrix / np.maximum(norms, 1e-12)
+        matrix = self.embed_array(texts_json)
         return json.dumps(
             {
                 "dim": int(matrix.shape[1]),

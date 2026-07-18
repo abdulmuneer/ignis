@@ -102,33 +102,33 @@ call, then the reply — and only the tool call's cache report is shown:
 
 ```text
 turn.started            turn_id=turn-1
-model.cache_report      prompt_tokens=200 cached_tokens=0   generated_tokens=20 source=max_num_cached_tokens
+model.cache_report      prompt_tokens=200 cached_tokens=0   generated_tokens=20 source=synthetic_fixture
 tool.proposed           name=get_order_status order_id=ORD-1001
 tool.finished           name=get_order_status ok=true
 turn.completed          turn_id=turn-1 tool=get_order_status
 
 turn.started            turn_id=turn-2
-model.cache_report      prompt_tokens=200 cached_tokens=128 generated_tokens=30 source=max_num_cached_tokens
+model.cache_report      prompt_tokens=200 cached_tokens=128 generated_tokens=30 source=synthetic_fixture
 tool.proposed           name=issue_refund_quote order_id=ORD-1001
 tool.approval_requested name=issue_refund_quote order_id=ORD-1001
 policy.denied           name=issue_refund_quote reason=requires_exact_confirmation
 turn.completed          turn_id=turn-2 status=approval_required
 
 turn.started            turn_id=turn-3        # "not yesterday — I changed my mind" (negative control)
-model.cache_report      prompt_tokens=200 cached_tokens=256 generated_tokens=20 source=max_num_cached_tokens
+model.cache_report      prompt_tokens=200 cached_tokens=256 generated_tokens=20 source=synthetic_fixture
 tool.proposed           name=get_order_status order_id=ORD-1001
 turn.completed          turn_id=turn-3 tool=get_order_status
 
 turn.started            turn_id=turn-4
 policy.confirmation_received order_id=ORD-1001
-model.cache_report      prompt_tokens=200 cached_tokens=384 generated_tokens=30 source=max_num_cached_tokens
+model.cache_report      prompt_tokens=200 cached_tokens=384 generated_tokens=30 source=synthetic_fixture
 tool.proposed           name=issue_refund_quote order_id=ORD-1001
 policy.approved         name=issue_refund_quote order_id=ORD-1001
 tool.finished           name=issue_refund_quote ok=true
 turn.completed          turn_id=turn-4 tool=issue_refund_quote
 
 turn.started            turn_id=turn-5
-model.cache_report      prompt_tokens=200 cached_tokens=512 generated_tokens=16 source=max_num_cached_tokens
+model.cache_report      prompt_tokens=200 cached_tokens=512 generated_tokens=16 source=synthetic_fixture
 tool.proposed           name=get_capability_info spec=refund_policy
 spec.fetched            name=refund_policy chars=…
 tool.finished           name=get_capability_info ok=true
@@ -141,7 +141,8 @@ Two things to read for. First, the refund tool emits `tool.approval_requested` +
 `policy.denied` and does **not** execute until a confirmation whose `order_id`
 matches the pending one yields `policy.approved` — turn 3's "not yesterday" is
 the negative control: it never reaches `policy.approved`. Second, every model
-call logs a `model.cache_report` carrying MAX's real `num_cached_tokens`
-(`source=max_num_cached_tokens`), not a harness estimate. The entry timeline
+call logs a `model.cache_report` with explicit provenance. This fixture trace is
+`source=synthetic_fixture`; a live MAX run uses `source=max_num_cached_tokens`.
+The entry timeline
 (`List[SessionEntry]`) holds the prompt-visible user messages, tool results,
 assistant replies, and the compaction summary.

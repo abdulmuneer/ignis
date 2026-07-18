@@ -1,136 +1,181 @@
-# Custom Backend Extension
+# Custom backend: runnable OpenAI-compatible adapter
 
-Shows how to implement the `Engine` trait for a different model provider.
-`RemoteBackend` calls any OpenAI-compatible endpoint over HTTP via a Python
-companion (`remote_backend.py`), following the same `max_engine.py` pattern:
-string-in / compact-JSON-out, with `std.python` bridging the Mojo side.
+This example is both reusable and executable. It implements Ignis's real
+`Engine` trait, translates OpenAI-compatible responses into Ignis
+`EngineResult` values, and includes an in-memory HTTP transport so the entire
+boundary can be tested without a network, model, server, or API key.
 
-This is useful for:
-- Testing the harness against `max serve` (the out-of-process alternative to MaxBackend)
-- Comparing harness behavior across providers (together.ai, Ollama, OpenAI)
-- Running the harness on a machine without a local GPU while a remote GPU serves the model
+## Run it now
 
-**Trade-off vs. `MaxBackend`:** `cached_tokens` reads 0 here because
-`remote_backend.py` does not parse the server's usage field. Prefix caching still
-happens inside the server, and an OpenAI-compatible endpoint *can* surface it via
-`usage.prompt_tokens_details.cached_tokens` (`max serve` does) — but you depend on
-the server to populate it, and you get OpenAI's coarser accounting rather than
-MAX's page-granular number. In-process reads `num_cached_tokens` directly and
-unconditionally.
+From the repository root:
 
-## What it adds to ignis.mojo
-
-Place `remote_backend.py` (from this directory) next to `ignis.mojo`, then paste
-this struct into `ignis.mojo` next to `MaxBackend`.
-
-### RemoteBackend struct
-
-```mojo
-struct RemoteBackend(Engine, Copyable, Movable):
-    """Engine backend that calls an OpenAI-compatible endpoint over HTTP.
-
-    cached_tokens is reported as 0 — this module does not parse the server's
-    OpenAI usage field (where a max serve endpoint can expose cache reuse). All
-    other harness behavior is identical to MaxBackend: same ToolCodec, same
-    policy, same event log.
-
-    endpoint: base URL, e.g. "http://localhost:8000"
-    model:    model name, e.g. "Qwen/Qwen3-8B"
-    api_key:  "EMPTY" for local max serve, real key for hosted providers
-    """
-    var py: PythonObject   # remote_backend module
-    var endpoint: String
-    var model: String
-    var api_key: String
-
-    def __init__(out self, endpoint: String, model: String, api_key: String) raises:
-        var sys = Python.import_module("sys")
-        var os = Python.import_module("os")
-        _ = sys.path.insert(0, os.getcwd())
-        self.py = Python.import_module("remote_backend")
-        self.endpoint = endpoint
-        self.model = model
-        self.api_key = api_key
-
-    def generate(
-        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
-    ) raises -> EngineResult:
-        var rj = String(self.py.call(
-            messages_json, tools_json, max_new_tokens,
-            self.endpoint, self.model, self.api_key,
-        ))
-        var parsed = parse(rj)
-        ref o = parsed.object()
-        return EngineResult(
-            String(o["text"].string()),
-            Int(o["prompt_tokens"].int()),
-            Int(o["cached_tokens"].int()),    # always 0 from remote_backend.py
-            Int(o["generated_tokens"].int()),
-        )
+```bash
+pixi install --frozen
+pixi run python examples/custom_backend/verify_remote_backend.py
+pixi run mojo build \
+  -I third_party/EmberJSON \
+  -I . \
+  -I examples/custom_backend \
+  examples/custom_backend/remote_backend_demo.mojo \
+  -o /tmp/ignis-remote-backend-demo
+/tmp/ignis-remote-backend-demo
 ```
 
-### Wiring it into a scenario
+The commands make no HTTP requests. Successful output ends with:
+
+```text
+REMOTE_BACKEND_PY_OK
+REMOTE_BACKEND_MOJO_OK
+```
+
+The Mojo executable verifies the boundary through the actual Ignis `Engine`
+trait. In particular, it checks:
+
+- tool schemas are present on a tool-enabled request;
+- `allow_tools=False` removes them at the Python transport boundary;
+- leading/trailing whitespace, newlines, and Unicode survive Python → JSON →
+  Mojo without `.strip()` or reconstruction;
+- prompt, completion, and cached-token metrics are parsed;
+- cache and metric provenance are explicit rather than inferred; and
+- malformed provider responses become errors instead of zero-valued successes.
+
+## Files
+
+- `remote_engine.mojo` — reusable `RemoteBackend(Engine)` implementation.
+- `remote_backend.py` — HTTP request builder, response decoder, and injectable
+  transport seam.
+- `remote_backend_demo.mojo` — standalone end-to-end Mojo verification.
+- `verify_remote_backend.py` — deeper model-free tests, including HTTP errors,
+  malformed metrics, invalid tool arguments, and missing usage fields.
+
+## Use it with an Ignis scenario
+
+Add `examples/custom_backend` to the Mojo import path, then import the backend;
+there is no source-copying step:
 
 ```mojo
-def run_retail_remote(event_log: String) raises:
-    var sys = Python.import_module("sys")
-    var os = Python.import_module("os")
-    _ = sys.path.insert(0, os.getcwd())
-    var endpoint = String(os.environ.get("IGNIS_ENDPOINT", "http://localhost:8000"))
-    var model = String(os.environ.get("IGNIS_MODEL", "Qwen/Qwen3-8B"))
-    var api_key = String(os.environ.get("IGNIS_API_KEY", "EMPTY"))
-    var harness = IgnisCore("ignis-retail-remote", "2026-06-02T00:00:00+04:00", model)
-    print("ignis: connecting to", endpoint, "model=", model)
-    var engine = RemoteBackend(endpoint, model, api_key)
+from ignis import IgnisCore, run_retail, write_event_log
+from remote_engine import RemoteBackend
+from std.python import Python
+
+
+def main() raises:
+    var engine = RemoteBackend(
+        "http://localhost:8000",  # base URL, /v1, or full completions URL
+        "Qwen/Qwen3-8B",
+        "EMPTY",                 # use a real key for a hosted provider
+    )
+    var harness = IgnisCore(
+        "retail-remote",
+        "2026-07-17T00:00:00+05:30",
+        "Qwen/Qwen3-8B",
+    )
+    harness.attach_event_log("events.remote.jsonl")
     run_retail(harness, engine)
-    write_event_log(harness, event_log)
-    assert_retail_invariants(harness)
-    print("session_id", harness.session_id, "entries", len(harness.entries), "events", len(harness.events))
-    print("note: cached_tokens=0 throughout (REST boundary, no in-process KV visibility)")
+    write_event_log(harness, "events.remote.jsonl")
 ```
 
-## Integration checklist
+Save that as `/tmp/retail_remote.mojo`, then build and run it:
 
-1. Copy `remote_backend.py` to the `ignis/` root.
-2. Paste `RemoteBackend` and `run_retail_remote` into `ignis.mojo`.
-3. Add `"retail-remote"` branch in `main()`.
-4. Add `make retail-remote` to `Makefile`:
-   ```makefile
-   retail-remote: build
-       IGNIS_ENDPOINT=http://localhost:8000 ./ignis retail-remote events.log
-   ```
-5. Start a separate `max serve` (or any compatible server), then run `make retail-remote`.
-
-## What the event log will show
-
-With `RemoteBackend`, the event log is structurally identical to the in-process
-path — same event kinds, same policy events, same tool replay — with one
-difference: every `model.cache_report` will read `cached_tokens=0`.
-
-```
-{"kind":"model.cache_report","details":"prompt_tokens=214 cached_tokens=0 ..."}
-{"kind":"model.cache_report","details":"prompt_tokens=256 cached_tokens=0 ..."}
+```bash
+pixi run mojo build \
+  -I third_party/EmberJSON \
+  -I . \
+  -I examples/custom_backend \
+  /tmp/retail_remote.mojo \
+  -o /tmp/retail-remote
+/tmp/retail-remote
 ```
 
-That 0 reflects this backend, not a hard REST limit: a server can report cache
-reuse in the OpenAI `usage` field, and you could parse it here. What in-process
-gives you is MAX's own page-granular `num_cached_tokens`, directly and without
-depending on the server to expose it.
-
-## Extending to other providers
-
-To target OpenAI, Ollama, or any other provider, instantiate `RemoteBackend`
-with its endpoint and a real API key:
+For `max serve`, Ollama, or another local OpenAI-compatible server, `EMPTY` is
+usually an acceptable key. For a hosted service, read the key from the
+environment on the Mojo side rather than committing it:
 
 ```mojo
-# OpenAI
-var engine = RemoteBackend("https://api.openai.com", "gpt-4o-mini", "<key>")
-
-# Ollama (local)
-var engine = RemoteBackend("http://localhost:11434", "llama3.2", "EMPTY")
+var os = Python.import_module("os")
+var endpoint = String(os.environ.get("IGNIS_ENDPOINT", "http://localhost:8000"))
+var model = String(os.environ.get("IGNIS_MODEL", "Qwen/Qwen3-8B"))
+var api_key = String(os.environ.get("IGNIS_API_KEY", "EMPTY"))
+var engine = RemoteBackend(endpoint, model, api_key)
 ```
 
-The `remote_backend.py` module handles the OpenAI-format `tool_calls` response
-and converts it to Hermes `<tool_call>...</tool_call>` format so `HermesToolCodec`
-parses it without changes. If the target uses a different tool format, add a
-conversion branch to `remote_backend.py` — the Mojo side stays the same.
+`RemoteBackend` accepts any of these endpoint forms and normalizes them to one
+completion URL:
+
+```text
+http://localhost:8000
+http://localhost:8000/v1
+http://localhost:8000/v1/chat/completions
+```
+
+Real HTTP mode lazily imports `requests`, which is already declared in Ignis's
+Pixi environment. Fixture mode uses only Python's standard library.
+
+## Boundary contract
+
+The Mojo adapter calls Python with:
+
+```text
+messages_json, tools_json, max_new_tokens,
+endpoint, model, api_key, allow_tools
+```
+
+Python returns compact JSON with every `EngineResult` field:
+
+```json
+{
+  "text": "...",
+  "prompt_tokens": 21,
+  "cached_tokens": 8,
+  "generated_tokens": 5,
+  "cache_source": "server_reported",
+  "kv_flush_status": "not_applicable_remote",
+  "diagnostic": "",
+  "metrics_source": "openai_usage"
+}
+```
+
+`allow_tools=False` is enforced again in Python. The adapter neither parses nor
+sends `tools_json` on that request, so a stale or malformed schema cannot leak
+through an answer-only call.
+
+Provider `message.content` is returned byte-for-byte after JSON decoding. An
+OpenAI `tool_calls` object has no original Hermes text, so the adapter emits a
+deterministic `<tool_call>...</tool_call>` envelope. If `function.arguments` is
+a JSON string, its internal whitespace is retained after validation. Every
+structured call is converted; multiple calls therefore remain visible to
+Ignis's codec, which can reject them according to the harness policy instead of
+the adapter silently dropping all but the first.
+
+## Metrics and cache provenance
+
+The adapter reads:
+
+```text
+usage.prompt_tokens
+usage.completion_tokens
+usage.prompt_tokens_details.cached_tokens
+```
+
+It also accepts the non-standard `usage.cached_tokens` fallback used by some
+compatible servers. A reported cached count receives
+`cache_source="server_reported"`: this proves what the server reported, but does
+not pretend to know whether memory or disk supplied it. If cached-token telemetry
+is absent, the result is `cached_tokens=0`, `cache_source="unreported"`, plus a
+diagnostic. If the whole usage object is absent, `metrics_source="unreported"`.
+
+This is intentionally less specific than the in-process `MaxBackend`, which can
+observe MAX's own `num_cached_tokens` and configured KV tier. The REST adapter
+does not manufacture that visibility.
+
+## Failure behavior
+
+The adapter raises `RemoteBackendError` for invalid input, transport/HTTP
+failure, invalid JSON, missing choices/messages, malformed tool arguments, and
+negative or non-integer token counts. API keys are sent only in the authorization
+header and are deliberately excluded from fixture reports and diagnostics.
+
+To extend the example for a provider with a different response envelope, keep
+the `call(...) -> compact JSON` contract and change `_parse_response` or
+`_tool_text`. The Mojo harness, tool codec, approval policy, and event log then
+remain unchanged.

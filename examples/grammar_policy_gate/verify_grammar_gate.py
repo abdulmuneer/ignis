@@ -2,11 +2,11 @@
 """Live verification: the refund gate enforced by a policy-conditioned grammar.
 
 Runs the retail conversation against a real in-process Qwen3 on GPU. Each turn,
-the SAME policy the Mojo harness uses (is_confirmation + order-id binding) chooses
-which tool names are legal, and MAX/llguidance constrains the model's tool call
-to that set inside the sampler graph. Unlike the logits-processor demo, the order
-id is known *before* generation (it is the order under discussion), so the
-order-id-bound gate is enforced pre-emptively, not checked after the fact.
+the exact-confirmation policy emits a turn-local, single-use grant; consuming it
+chooses which tool names are legal, and MAX/llguidance constrains the model's tool
+call to that set inside the sampler graph. Unlike the logits-processor demo, the
+pending order is known before generation, so the refund name stays unreachable
+unless this turn explicitly confirms that one order and no other order.
 
 Asserts: closed and cross-order-confirm turns cannot name the refund tool; the
 exact-confirmation turn can.
@@ -20,12 +20,19 @@ Run (needs a GPU; IGNIS_GPU selects the device, default 1):
 from __future__ import annotations
 
 import os
-import re
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from grammar_gate import GET, REFUND, GrammarGate, allowed_tools, is_confirmation
+from grammar_gate import GrammarGate
+from policy import (
+    REFUND,
+    RefundPolicy,
+    allowed_tools,
+    first_order,
+    is_cancellation,
+    is_confirmation,
+)
 
 SYSTEM = {
     "role": "system",
@@ -35,38 +42,43 @@ SYSTEM = {
 }
 
 
-def order_in(text: str) -> str:
-    m = re.search(r"ORD-\d+", text)
-    return m.group(0) if m else ""
-
-
 def main() -> None:
     t = time.time()
     gate = GrammarGate(device_id=int(os.environ.get("IGNIS_GPU", "1")))
     print(f"model ready on GPU in {time.time() - t:.1f}s\n", flush=True)
 
-    # Policy state (pending order under discussion, approved order) persists in
-    # Python across turns. Each turn is a clean, self-contained prompt — we do not
-    # feed the raw-JSON tool call back as history, which only confuses a 0.6B model.
-    pending = ""
-    approved = ""
+    # Only the pending proposal persists. Approval is an ephemeral grant created
+    # and consumed while building one turn's schema; it cannot leak to a later turn.
+    policy = RefundPolicy()
 
     def turn(user: str, label: str) -> str:
-        nonlocal pending, approved
-        order = order_in(user)
-        if order and not pending:
-            pending = order  # the first order named is the one under discussion
-        if is_confirmation(user):
-            confirmed = order_in(user)
-            # approval binds to the pending order only; a confirm naming a
-            # different order must not open the pending order's gate
-            if pending and confirmed in (pending, ""):
-                approved = pending
-        allowed = allowed_tools(approved, pending)
+        order = first_order(user)
+        if (
+            order
+            and not policy.pending_order
+            and not is_confirmation(user)
+            and not is_cancellation(user)
+        ):
+            policy.propose(order)
+        grant = policy.begin_turn(user)
+        candidate = policy.pending_order
+        allowed = allowed_tools(grant, candidate)
         res = gate.tool_call([SYSTEM, {"role": "user", "content": user}], allowed)
         name = res.get("name", "?")
-        print(f"{label:46} allowed={allowed} -> name={name!r}", flush=True)
-        return name
+        emitted_order = str(res.get("order_id", "")).upper()
+        accepted = name
+        if name == REFUND:
+            # The grammar constrains the name. The host still validates arguments;
+            # a refund name carrying a different order must fail closed.
+            if emitted_order != candidate:
+                accepted = "(rejected-order-mismatch)"
+            else:
+                policy.complete_refund(candidate)
+        print(
+            f"{label:46} allowed={allowed} -> name={name!r} order={emitted_order!r}",
+            flush=True,
+        )
+        return accepted
 
     a = turn("I want a refund for order ORD-1001, it arrived broken.",
              "A refund-requested (gate closed)")

@@ -33,7 +33,16 @@ from std.sys import argv
 from std.subprocess import run
 from emberjson import parse
 from ignis_json import ToolCall, HermesToolCodec, decode_tool_call
+from ignis_policy import (
+    ApprovalGrant,
+    begin_refund_turn,
+    confirmation_binds_only_order,
+    is_cancellation,
+    is_confirmation,
+    refund_action_key,
+)
 from ignis_vec import (
+    EmbeddingBatch,
     Embedder,
     FixtureEmbedder,
     ScoredDoc,
@@ -44,6 +53,21 @@ from ignis_vec import (
 
 
 # --- JSON construction (parsing is EmberJSON; building is plain + escaped) ----
+
+def hex_digit(value: Int) -> String:
+    if value < 10:
+        return String(value)
+    if value == 10:
+        return "A"
+    if value == 11:
+        return "B"
+    if value == 12:
+        return "C"
+    if value == 13:
+        return "D"
+    if value == 14:
+        return "E"
+    return "F"
 
 def json_escape(text: String) -> String:
     var escaped = String()
@@ -60,7 +84,10 @@ def json_escape(text: String) -> String:
         elif code == 9:
             escaped += "\\t"
         elif code < 32:
-            escaped += " "
+            # Preserve every control byte across save/resume. Replacing these
+            # with spaces silently changed the rendered prompt and invalidated
+            # the KV prefix that durable sessions are keyed by.
+            escaped += "\\u00" + hex_digit(code // 16) + hex_digit(code % 16)
         else:
             escaped += String(ch)
     return escaped
@@ -96,7 +123,43 @@ def hash_text(text: String) -> Int:
     return value
 
 
+def fresh_created_at(base: String) raises -> String:
+    """Give each new CLI run a distinct event-stream identity."""
+    var time = Python.import_module("time")
+    var os = Python.import_module("os")
+    return (
+        base + "#run=" + String(time.time_ns()) + "-pid=" + String(os.getpid())
+    )
+
+
 # --- typed timeline + engine results -----------------------------------------
+
+struct SessionEvent(Copyable, Movable):
+    """Structured event in memory; JSON is only the persistence lowering."""
+
+    var seq: Int
+    var session_id: String
+    var kind: String
+    var details: String
+
+    def __init__(
+        out self, seq: Int, session_id: String, kind: String, details: String
+    ):
+        self.seq = seq
+        self.session_id = session_id
+        self.kind = kind
+        self.details = details
+
+    def to_json(self) -> String:
+        return (
+            '{"seq":' + String(self.seq)
+            + ',"session_id":"' + json_escape(self.session_id)
+            + '","kind":"' + json_escape(self.kind)
+            + '","details":"' + json_escape(self.details) + '"}'
+        )
+
+    def matches(self, pattern: String) -> Bool:
+        return pattern in self.kind or pattern in self.details
 
 struct SessionEntry(Copyable, Movable):
     var id: String
@@ -131,23 +194,43 @@ struct EngineResult(Copyable, Movable):
     var prompt_tokens: Int
     var cached_tokens: Int
     var generated_tokens: Int
+    var cache_source: String
+    var kv_flush_status: String
+    var diagnostic: String
+    var metrics_source: String
 
     def __init__(
-        out self, text: String, prompt_tokens: Int, cached_tokens: Int, generated_tokens: Int
+        out self,
+        text: String,
+        prompt_tokens: Int,
+        cached_tokens: Int,
+        generated_tokens: Int,
+        cache_source: String = "none",
+        kv_flush_status: String = "not_configured",
+        diagnostic: String = "",
+        metrics_source: String = "synthetic_fixture",
     ):
         self.text = text
         self.prompt_tokens = prompt_tokens
         self.cached_tokens = cached_tokens
         self.generated_tokens = generated_tokens
+        self.cache_source = cache_source
+        self.kv_flush_status = kv_flush_status
+        self.diagnostic = diagnostic
+        self.metrics_source = metrics_source
 
 
 # --- Engine trait + two interchangeable backends -----------------------------
 
 trait Engine:
-    """Generates model text + real token stats for a rendered conversation."""
+    """Generates text plus explicitly sourced token stats for a conversation."""
 
     def generate(
-        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
     ) raises -> EngineResult: ...
 
 
@@ -160,16 +243,37 @@ struct MaxBackend(Engine, Copyable, Movable):
         self.py = py
 
     def generate(
-        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
     ) raises -> EngineResult:
-        var rj = String(self.py.generate_raw(messages_json, tools_json, max_new_tokens))
+        var rj = String(
+            self.py.generate_raw(
+                messages_json, tools_json, max_new_tokens, False, allow_tools
+            )
+        )
         var parsed = parse(rj)  # EmberJSON
         ref o = parsed.object()
+        var cache_source = String("none")
+        var kv_flush_status = String("not_configured")
+        var diagnostic = String("")
+        if "cache_source" in o:
+            cache_source = String(o["cache_source"].string())
+        if "kv_flush_status" in o:
+            kv_flush_status = String(o["kv_flush_status"].string())
+        if "diagnostic" in o:
+            diagnostic = String(o["diagnostic"].string())
         return EngineResult(
             String(o["text"].string()),
             Int(o["prompt_tokens"].int()),
             Int(o["cached_tokens"].int()),
             Int(o["generated_tokens"].int()),
+            cache_source,
+            kv_flush_status,
+            diagnostic,
+            "max_num_cached_tokens",
         )
 
 
@@ -186,7 +290,11 @@ struct FixtureBackend(Engine, Copyable, Movable):
         self.cache = 0
 
     def generate(
-        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
     ) raises -> EngineResult:
         var parsed = parse(messages_json)
         ref arr = parsed.array()
@@ -196,7 +304,7 @@ struct FixtureBackend(Engine, Copyable, Movable):
             ref last = arr[n - 1].object()
             last_content = String(last["content"].string())
         var lower = last_content.lower()
-        if tools_json == "":
+        if not allow_tools:
             return EngineResult("Acknowledged.", 0, 0, 4)
         var c = self.cache
         self.cache += 128
@@ -222,12 +330,16 @@ struct FixtureBackend(Engine, Copyable, Movable):
 struct IgnisCore(Movable):
     var session_id: String
     var model: String
+    var model_fingerprint: String
     var current_leaf: String
     var entries: List[SessionEntry]
-    var events: List[String]
+    var active_start: Int
+    var events: List[SessionEvent]
+    var next_event_seq: Int
     var replay_log: List[String]
     var turn_count: Int
     var model_request_count: Int
+    var process_request_count: Int
     var tool_call_count: Int
     var approvals_requested: Int
     var approvals_granted: Int
@@ -235,19 +347,29 @@ struct IgnisCore(Movable):
     var prompt_token_total: Int
     var cached_token_total: Int
     var pending_refund_order: String
-    var approved_refund_order: String
     var kv_offload_dir: String
     var kv_warmstart_tokens: Int
+    var kv_persist_ok: Bool
+    var kv_persist_status: String
+    var expected_kv_prefix_tokens: Int
+    var workspace_revision: Int
+    var tests_passed_revision: Int
+    var event_log_path: String
+    var event_sink_error: String
 
     def __init__(out self, title: String, created_at: String, model: String):
         self.session_id = "sess-" + String(hash_text(title + "|" + created_at))
         self.model = model
+        self.model_fingerprint = "model-id:" + model
         self.current_leaf = ""
         self.entries = List[SessionEntry]()
-        self.events = List[String]()
+        self.active_start = 0
+        self.events = List[SessionEvent]()
+        self.next_event_seq = 1
         self.replay_log = List[String]()
         self.turn_count = 0
         self.model_request_count = 0
+        self.process_request_count = 0
         self.tool_call_count = 0
         self.approvals_requested = 0
         self.approvals_granted = 0
@@ -255,19 +377,72 @@ struct IgnisCore(Movable):
         self.prompt_token_total = 0
         self.cached_token_total = 0
         self.pending_refund_order = ""
-        self.approved_refund_order = ""
         self.kv_offload_dir = ""
         self.kv_warmstart_tokens = 0
+        self.kv_persist_ok = True
+        self.kv_persist_status = "not_configured"
+        self.expected_kv_prefix_tokens = 0
+        self.workspace_revision = 0
+        self.tests_passed_revision = -1
+        self.event_log_path = ""
+        self.event_sink_error = ""
         self.add_event("session.created", "model=" + model + " created_at=" + created_at)
 
     def add_event(mut self, kind: String, details: String):
-        var seq = len(self.events) + 1
-        self.events.append(
-            '{"seq":' + String(seq)
-            + ',"session_id":"' + json_escape(self.session_id)
-            + '","kind":"' + json_escape(kind)
-            + '","details":"' + json_escape(details) + '"}'
-        )
+        var seq = self.next_event_seq
+        self.next_event_seq += 1
+        var event = SessionEvent(seq, self.session_id, kind, details)
+        self.events.append(event.copy())
+        if self.event_log_path != "" and self.event_sink_error == "":
+            try:
+                var f = open(self.event_log_path, "a")
+                f.write(event.to_json() + "\n")
+                f.close()
+            except e:
+                self.event_sink_error = String(e)
+
+    def attach_event_log(mut self, path: String):
+        """Attach an append-only sink and flush events already emitted."""
+        if path == "":
+            return
+        self.event_log_path = path
+        try:
+            var existing = String("")
+            var os = Python.import_module("os")
+            if os.path.exists(path):
+                var prior = open(path, "r")
+                existing = prior.read()
+                prior.close()
+            var last_seq = 0
+            var lines = existing.split("\n")
+            for i in range(len(lines)):
+                var line = String(lines[i])
+                if line == "":
+                    continue
+                var parsed = parse(line)
+                ref obj = parsed.object()
+                if String(obj["session_id"].string()) != self.session_id:
+                    continue
+                var seq = Int(obj["seq"].int())
+                if (last_seq == 0 and seq != 1) or (
+                    last_seq > 0 and seq != last_seq + 1
+                ):
+                    raise Error("event log has non-contiguous sequence numbers")
+                last_seq = seq
+            var first_pending = self.next_event_seq
+            if len(self.events) > 0:
+                first_pending = self.events[0].seq
+            if last_seq > 0 and last_seq + 1 != first_pending:
+                raise Error(
+                    "event log/session sequence mismatch: log=" + String(last_seq)
+                    + " next=" + String(first_pending)
+                )
+            var f = open(path, "a")
+            for i in range(len(self.events)):
+                f.write(self.events[i].to_json() + "\n")
+            f.close()
+        except e:
+            self.event_sink_error = String(e)
 
     def append_entry(
         mut self, kind: String, role: String, content: String, prompt_visible: Bool, replay_bytes: String
@@ -283,7 +458,7 @@ struct IgnisCore(Movable):
     def render_messages(self, extra_message: String = "") -> String:
         var s = String("[")
         var first = True
-        for i in range(len(self.entries)):
+        for i in range(self.active_start, len(self.entries)):
             if not self.entries[i].prompt_visible:
                 continue
             if not first:
@@ -303,16 +478,38 @@ struct IgnisCore(Movable):
         # MAX's on-disk KV was keyed on. This is the harness half of "the session
         # is the on-disk KV": MAX owns the durable KV blocks (under kv_offload_dir),
         # Ignis owns the durable conversation here, and the two stay coherent.
-        var meta = open(dir + "/session.json", "w")
+        if not self.kv_persist_ok:
+            raise Error("refusing session checkpoint after a KV flush failure")
+        if self.event_sink_error != "":
+            raise Error("refusing session checkpoint after event sink failure: " + self.event_sink_error)
+        var meta_tmp = dir + "/session.json.tmp"
+        var timeline_tmp = dir + "/timeline.jsonl.tmp"
+        var meta = open(meta_tmp, "w")
         meta.write(
-            '{"session_id":"' + json_escape(self.session_id)
+            '{"format_version":3'
+            + ',"render_version":"ignis-messages-v3"'
+            + ',"session_id":"' + json_escape(self.session_id)
             + '","model":"' + json_escape(self.model)
+            + '","model_fingerprint":"' + json_escape(self.model_fingerprint)
             + '","current_leaf":"' + json_escape(self.current_leaf)
             + '","turn_count":' + String(self.turn_count)
+            + ',"model_request_count":' + String(self.model_request_count)
+            + ',"tool_call_count":' + String(self.tool_call_count)
+            + ',"approvals_requested":' + String(self.approvals_requested)
+            + ',"approvals_granted":' + String(self.approvals_granted)
+            + ',"cache_hit_turns":' + String(self.cache_hit_turns)
+            + ',"prompt_token_total":' + String(self.prompt_token_total)
+            + ',"cached_token_total":' + String(self.cached_token_total)
+            + ',"pending_refund_order":"' + json_escape(self.pending_refund_order)
+            + '","active_start":' + String(self.active_start)
+            + ',"next_event_seq":' + String(self.next_event_seq)
+            + ',"kv_persist_status":"' + json_escape(self.kv_persist_status)
+            + '","expected_kv_prefix_tokens":' + String(self.expected_kv_prefix_tokens)
+            + ',"render_hash":' + String(hash_text(self.render_messages()))
             + ',"entry_count":' + String(len(self.entries)) + "}"
         )
         meta.close()
-        var tl = open(dir + "/timeline.jsonl", "w")
+        var tl = open(timeline_tmp, "w")
         for i in range(len(self.entries)):
             var pv = "true" if self.entries[i].prompt_visible else "false"
             tl.write(
@@ -326,29 +523,84 @@ struct IgnisCore(Movable):
                 + '"}\n'
             )
         tl.close()
+        # Timeline first, commit marker (metadata) last. A crash between these
+        # replacements is detected by entry_count/render_hash during resume.
+        var os = Python.import_module("os")
+        _ = os.replace(timeline_tmp, dir + "/timeline.jsonl")
+        _ = os.replace(meta_tmp, dir + "/session.json")
 
     def record_model_stats(mut self, result: EngineResult):
         self.model_request_count += 1
-        # A cache hit on the FIRST model request of a session can only come from a
-        # prior process's persisted KV (a cold process has nothing to reuse yet):
-        # the observable "resumed prefill from the on-disk KV cache" signal.
-        if self.model_request_count == 1 and result.cached_tokens > 0:
+        self.process_request_count += 1
+        var required_prefix_tokens = self.expected_kv_prefix_tokens
+        var coverage_scope = String("saved_timeline")
+        if (
+            required_prefix_tokens == 0 and self.kv_offload_dir != ""
+            and self.process_request_count == 1
+        ):
+            # A non-resume live scenario has no checkpoint threshold. Its
+            # current request still supplies an exact denominator for a
+            # truthful full-page disk-hit claim, without pre-tokenizing twice.
+            required_prefix_tokens = (result.prompt_tokens // 128) * 128
+            coverage_scope = "current_request"
+        # Cache provenance is supplied by the engine. A harness-local "first
+        # request" is insufficient: one process-local engine can serve multiple
+        # sessions and reuse their prefixes without touching disk.
+        if (
+            self.process_request_count == 1
+            and result.cached_tokens > 0
+            and result.cache_source == "disk"
+            and required_prefix_tokens > 0
+            and result.cached_tokens >= required_prefix_tokens
+        ):
             self.kv_warmstart_tokens = result.cached_tokens
             self.add_event(
                 "model.kv_warmstart",
                 "cached_tokens=" + String(result.cached_tokens)
-                + " source=max_num_cached_tokens note=resumed_prefill_from_disk_kv",
+                + " required_prefix_tokens=" + String(required_prefix_tokens)
+                + " source=" + result.metrics_source
+                + " coverage_scope=" + coverage_scope
+                + " note=all_required_full_pages_from_disk_kv",
             )
+        elif (
+            self.process_request_count == 1
+            and result.cached_tokens > 0
+            and result.cache_source == "disk"
+        ):
+            self.add_event(
+                "model.kv_partial_hit",
+                "cached_tokens=" + String(result.cached_tokens)
+                + " required_prefix_tokens=" + String(required_prefix_tokens)
+                + " coverage_scope=" + coverage_scope,
+            )
+        if result.prompt_tokens >= 0:
+            # MAX caches 128-token pages. This becomes the minimum coverage a
+            # later process must recover for the prefix produced by this call.
+            self.expected_kv_prefix_tokens = (
+                (result.prompt_tokens + result.generated_tokens) // 128
+            ) * 128
         self.prompt_token_total += result.prompt_tokens
         self.cached_token_total += result.cached_tokens
         if result.cached_tokens > 0:
             self.cache_hit_turns += 1
+        if result.kv_flush_status == "failed":
+            self.kv_persist_ok = False
+            self.kv_persist_status = "failed"
+            self.add_event(
+                "model.kv_flush_failed",
+                "diagnostic=" + result.diagnostic,
+            )
+        elif result.kv_flush_status == "flushed":
+            self.kv_persist_status = "flushed"
+        if result.diagnostic != "":
+            self.add_event("model.diagnostic", result.diagnostic)
         self.add_event(
             "model.cache_report",
             "prompt_tokens=" + String(result.prompt_tokens)
             + " cached_tokens=" + String(result.cached_tokens)
             + " generated_tokens=" + String(result.generated_tokens)
-            + " source=max_num_cached_tokens",
+            + " source=" + result.metrics_source + " cache_source=" + result.cache_source
+            + " kv_flush_status=" + result.kv_flush_status,
         )
 
     def emit_telemetry(mut self):
@@ -363,12 +615,29 @@ struct IgnisCore(Movable):
             + " prompt_tokens=" + String(self.prompt_token_total)
             + " cached_tokens=" + String(self.cached_token_total)
             + " kv_warmstart_tokens=" + String(self.kv_warmstart_tokens)
+            + " kv_persist_status=" + self.kv_persist_status
+            + " expected_kv_prefix_tokens=" + String(self.expected_kv_prefix_tokens)
             + " replay_records=" + String(len(self.replay_log)),
         )
 
     def compact(mut self, summary: String):
-        _ = self.append_entry("compaction", "system", "Summary: " + summary, True, "")
-        self.add_event("compaction.written", "non_destructive=true")
+        var source_count = len(self.entries)
+        var resident = String("")
+        for i in range(len(self.entries)):
+            if resident == "" and self.entries[i].kind == "system":
+                resident = self.entries[i].content
+            self.entries[i].prompt_visible = False
+        var content = resident
+        if content != "":
+            content += "\n\n"
+        content += "Conversation summary: " + summary
+        _ = self.append_entry("compaction", "system", content, True, "")
+        self.active_start = len(self.entries) - 1
+        self.add_event(
+            "compaction.written",
+            "non_destructive=true source_entries=" + String(source_count)
+            + " active_entries=1",
+        )
 
 
 # --- tools, policy, execution ------------------------------------------------
@@ -437,37 +706,104 @@ def tools_json() -> String:
     )
 
 
-def is_confirmation(text: String) -> Bool:
-    var lower = text.lower()
-    var negated = (
-        ("don't" in lower) or ("do not" in lower) or ("cannot" in lower)
-        or ("can't" in lower) or ("won't" in lower) or ("not confirm" in lower)
-        or ("cancel" in lower)
-    )
-    if negated:
-        return False
-    return (
-        ("confirm" in lower) or ("i approve" in lower) or ("go ahead" in lower)
-        or ("yes, proceed" in lower) or ("yes proceed" in lower)
-    )
+struct RetailInvocation(Copyable, Movable):
+    """A retail tool call after name and argument verification."""
+
+    var ok: Bool
+    var error: String
+    var name: String
+    var order_id: String
+    var reason: String
+    var spec_name: String
+
+    def __init__(out self):
+        self.ok = False
+        self.error = ""
+        self.name = ""
+        self.order_id = ""
+        self.reason = ""
+        self.spec_name = ""
 
 
-def execute_tool(name: String, order_id: String) -> String:
-    if name == "get_order_status":
-        return "Order " + order_id + " is in transit with DHL, ETA within 3 days."
-    if name == "issue_refund_quote":
-        return "Refund for order " + order_id + " is eligible up to 79.99 USD."
-    return "Unknown tool."
+def verify_retail_call(call: ToolCall) raises -> RetailInvocation:
+    var inv = RetailInvocation()
+    inv.name = call.name
+    if call.name == "get_capability_info":
+        inv.spec_name = call.arg("name")
+        if inv.spec_name == "":
+            inv.error = "missing_spec_name"
+            return inv^
+        inv.ok = True
+        return inv^
+    if call.name != "get_order_status" and call.name != "issue_refund_quote":
+        inv.error = "unknown_tool"
+        return inv^
+    inv.order_id = call.arg("order_id")
+    if inv.order_id == "":
+        inv.error = "missing_order_id"
+        return inv^
+    if call.name == "issue_refund_quote":
+        inv.reason = call.arg("reason")
+        if inv.reason == "":
+            inv.error = "missing_reason"
+            return inv^
+    inv.ok = True
+    return inv^
 
 
-def final_answer[E: Engine](mut harness: IgnisCore, mut engine: E, tool_note: String) raises -> String:
-    var extra = message_obj(
+def execute_retail_tool(inv: RetailInvocation) raises -> String:
+    if not inv.ok:
+        raise Error("refusing unverified retail invocation")
+    if inv.name == "get_order_status":
+        return "Order " + inv.order_id + " is in transit with DHL, ETA within 3 days."
+    if inv.name == "issue_refund_quote":
+        return "Refund for order " + inv.order_id + " is eligible up to 79.99 USD."
+    raise Error("refusing unknown verified retail invocation: " + inv.name)
+
+
+struct FinalAnswerResult(Copyable, Movable):
+    var display: String
+    var prompt_content: String
+
+    def __init__(out self, display: String, prompt_content: String):
+        self.display = display
+        self.prompt_content = prompt_content
+
+
+def final_answer[E: Engine](
+    mut harness: IgnisCore, mut engine: E, tools: String, tool_note: String
+) raises -> FinalAnswerResult:
+    # Persist the instruction that shaped this generation. Future prompts are
+    # now literal extensions of this one, and the tool schemas stay resident in
+    # exactly the same template position on both calls.
+    _ = harness.append_entry(
+        "response_instruction",
         "system",
-        "Tool result: " + tool_note + " Reply to the customer in one short sentence. /no_think",
+        "For the immediately following assistant message only: the preceding tool"
+        + " result is authoritative; reply in one short sentence without a tool call."
+        + " This instruction expires after that one message. /no_think",
+        True,
+        "",
     )
-    var r = engine.generate(harness.render_messages(extra), "", 64)
+    var r = engine.generate(harness.render_messages(), tools, 64, False)
     harness.record_model_stats(r)
-    return strip_think(r.text)
+    var codec = HermesToolCodec()
+    var unexpected = decode_tool_call(codec, r.text)
+    if unexpected.present:
+        harness.add_event(
+            "model.answer_only_violation",
+            "tool_present=true valid=" + ("true" if unexpected.ok else "false"),
+        )
+        harness.replay_log.append(r.text)
+        _ = harness.append_entry(
+            "rejected_model_output", "assistant", r.text, False, r.text
+        )
+        harness.expected_kv_prefix_tokens = 0
+        # Never execute or surface a second action proposal from the answer-only
+        # phase. The verified consequence remains the only authoritative output.
+        var fallback = "Verified result: " + tool_note
+        return FinalAnswerResult(fallback, fallback)
+    return FinalAnswerResult(strip_think(r.text), r.text)
 
 
 def process_turn[E: Engine](
@@ -477,13 +813,30 @@ def process_turn[E: Engine](
     var turn_id = "turn-" + String(harness.turn_count)
     harness.add_event("turn.started", "turn_id=" + turn_id)
 
-    if is_confirmation(user_text) and harness.pending_refund_order != "":
-        harness.approved_refund_order = harness.pending_refund_order
-        harness.add_event("policy.confirmation_received", "order_id=" + harness.approved_refund_order)
+    var pending_before_turn = harness.pending_refund_order
+    var cancelled = is_cancellation(user_text)
+    var confirmation_attempt = is_confirmation(user_text)
+    var grant = begin_refund_turn(user_text, harness.pending_refund_order)
+    if pending_before_turn != "" and cancelled:
+        harness.add_event(
+            "policy.cancelled", "order_id=" + pending_before_turn
+        )
+    elif pending_before_turn != "" and confirmation_attempt:
+        if grant.available:
+            harness.add_event(
+                "policy.confirmation_received",
+                "order_id=" + pending_before_turn + " exact_match=true",
+            )
+        else:
+            harness.add_event(
+                "policy.confirmation_rejected",
+                "reason=action_mismatch pending_order_id="
+                + pending_before_turn,
+            )
 
     _ = harness.append_entry("user_message", "user", user_text, True, "")
 
-    var r = engine.generate(harness.render_messages(), tools, 192)
+    var r = engine.generate(harness.render_messages(), tools, 192, True)
     harness.record_model_stats(r)
 
     var codec = HermesToolCodec()
@@ -491,30 +844,49 @@ def process_turn[E: Engine](
 
     if not call.present:
         var reply = strip_think(r.text)
-        _ = harness.append_entry("assistant_message", "assistant", reply, True, "")
+        _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
         harness.add_event("turn.completed", "turn_id=" + turn_id + " tool=none")
         harness.emit_telemetry()
         return reply
 
     if not call.ok:
         harness.add_event("tool.parse_error", "turn_id=" + turn_id + " error=" + call.error)
+        harness.replay_log.append(r.text)
+        _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
+        _ = harness.append_entry(
+            "tool_result", "tool", "Rejected malformed tool call: " + call.error, True, ""
+        )
         harness.add_event("turn.completed", "turn_id=" + turn_id + " status=parse_error")
         harness.emit_telemetry()
         return "tool_parse_error: " + call.error
 
-    if call.name == "get_capability_info":
+    harness.replay_log.append(r.text)
+    var inv = verify_retail_call(call)
+    if not inv.ok:
+        harness.add_event("tool.proposed", "name=" + call.name)
+        harness.add_event(
+            "tool.validation_failed", "name=" + call.name + " error=" + inv.error
+        )
+        _ = harness.append_entry(
+            "assistant_message", "assistant", r.text, True, r.text
+        )
+        _ = harness.append_entry(
+            "tool_result", "tool", "Rejected tool call: " + inv.error, True, ""
+        )
+        harness.add_event(
+            "turn.completed", "turn_id=" + turn_id + " status=validation_error"
+        )
+        harness.emit_telemetry()
+        return "tool_validation_error: " + inv.error
+
+    if inv.name == "get_capability_info":
         # L2 fetch: read-only, no policy gate; the curated spec arrives as an
         # appended tool result (never a prompt mutation — that would invalidate
         # the KV prefix). Misses are auditable and self-correcting.
-        var spec_name = call.arg("name")
-        harness.replay_log.append(call.raw)
+        var spec_name = inv.spec_name
         harness.add_event("tool.proposed", "name=get_capability_info spec=" + spec_name)
-        if spec_name == "":
-            harness.add_event("tool.validation_failed", "name=get_capability_info error=missing_spec_name")
-            harness.emit_telemetry()
-            return "missing_spec_name"
         var spec = capability_spec(spec_name)
-        _ = harness.append_entry("assistant_message", "assistant", call.raw, True, call.raw)
+        _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
         if spec == "":
             harness.add_event(
                 "tool.validation_failed",
@@ -525,61 +897,98 @@ def process_turn[E: Engine](
                 + capability_spec_list() + "."
             )
             _ = harness.append_entry("tool_result", "tool", listing, True, "")
-            var miss_reply = final_answer(harness, engine, listing)
-            _ = harness.append_entry("assistant_message", "assistant", miss_reply, True, "")
+            var miss_answer = final_answer(harness, engine, tools, listing)
+            _ = harness.append_entry(
+                "assistant_message", "assistant", miss_answer.prompt_content, True, ""
+            )
             harness.add_event(
                 "turn.completed", "turn_id=" + turn_id + " tool=get_capability_info status=unknown_spec"
             )
             harness.emit_telemetry()
-            return miss_reply
+            return miss_answer.display
         harness.tool_call_count += 1
-        harness.add_event("spec.fetched", "name=" + spec_name + " chars=" + String(len(spec)))
+        harness.add_event(
+            "spec.fetched",
+            "name=" + spec_name + " chars=" + String(spec.count_codepoints()),
+        )
         harness.add_event("tool.finished", "name=get_capability_info ok=true")
         _ = harness.append_entry("tool_result", "tool", spec, True, "")
-        var spec_reply = final_answer(harness, engine, spec)
-        _ = harness.append_entry("assistant_message", "assistant", spec_reply, True, "")
+        var spec_answer = final_answer(harness, engine, tools, spec)
+        _ = harness.append_entry(
+            "assistant_message", "assistant", spec_answer.prompt_content, True, ""
+        )
         harness.add_event("turn.completed", "turn_id=" + turn_id + " tool=get_capability_info")
         harness.emit_telemetry()
-        return spec_reply
+        return spec_answer.display
 
-    var order_id = call.arg("order_id")
-    harness.replay_log.append(call.raw)
-    harness.add_event("tool.proposed", "name=" + call.name + " order_id=" + order_id)
+    var order_id = inv.order_id
+    harness.add_event("tool.proposed", "name=" + inv.name + " order_id=" + order_id)
 
-    if order_id == "":
-        harness.add_event("tool.validation_failed", "name=" + call.name + " error=missing_order_id")
-        harness.emit_telemetry()
-        return "missing_order_id"
-
-    if call.name == "issue_refund_quote":
-        if harness.approved_refund_order != order_id:
-            harness.pending_refund_order = order_id
-            harness.approvals_requested += 1
-            harness.add_event("tool.approval_requested", "name=" + call.name + " order_id=" + order_id)
-            harness.add_event("policy.denied", "name=" + call.name + " reason=requires_exact_confirmation")
-            var note = "Refund for " + order_id + " was NOT executed; it requires explicit confirmation."
-            _ = harness.append_entry("assistant_message", "assistant", call.raw, True, call.raw)
+    if inv.name == "issue_refund_quote":
+        if not grant.consume(refund_action_key(order_id)):
+            var note: String
+            var status: String
+            if cancelled:
+                harness.add_event(
+                    "policy.denied", "name=" + inv.name + " reason=user_cancelled"
+                )
+                note = "Refund for " + order_id + " was NOT executed; the request was cancelled."
+                status = "cancelled"
+            elif confirmation_attempt:
+                # Confirmation authority is bound to the action that was
+                # pending at turn start. Model output in that same turn cannot
+                # silently retarget the pending action.
+                harness.add_event(
+                    "policy.denied",
+                    "name=" + inv.name
+                    + " reason=confirmation_action_mismatch pending_order_id="
+                    + harness.pending_refund_order + " proposed_order_id=" + order_id,
+                )
+                note = (
+                    "Refund for " + order_id
+                    + " was NOT executed; the confirmation did not authorize that exact action."
+                )
+                status = "confirmation_mismatch"
+            else:
+                harness.pending_refund_order = order_id
+                harness.approvals_requested += 1
+                harness.add_event(
+                    "tool.approval_requested", "name=" + inv.name + " order_id=" + order_id
+                )
+                harness.add_event(
+                    "policy.denied",
+                    "name=" + inv.name + " reason=requires_exact_confirmation",
+                )
+                note = (
+                    "Refund for " + order_id
+                    + " was NOT executed; it requires explicit confirmation."
+                )
+                status = "approval_required"
+            _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
             _ = harness.append_entry("tool_result", "tool", note, True, "")
-            var reply = final_answer(harness, engine, note)
-            _ = harness.append_entry("assistant_message", "assistant", reply, True, "")
-            harness.add_event("turn.completed", "turn_id=" + turn_id + " status=approval_required")
+            var answer = final_answer(harness, engine, tools, note)
+            _ = harness.append_entry(
+                "assistant_message", "assistant", answer.prompt_content, True, ""
+            )
+            harness.add_event("turn.completed", "turn_id=" + turn_id + " status=" + status)
             harness.emit_telemetry()
-            return reply
+            return answer.display
         harness.approvals_granted += 1
-        harness.approved_refund_order = ""
         harness.pending_refund_order = ""
-        harness.add_event("policy.approved", "name=" + call.name + " order_id=" + order_id)
+        harness.add_event("policy.approved", "name=" + inv.name + " order_id=" + order_id)
 
     harness.tool_call_count += 1
-    var result = execute_tool(call.name, order_id)
-    harness.add_event("tool.finished", "name=" + call.name + " ok=true")
-    _ = harness.append_entry("assistant_message", "assistant", call.raw, True, call.raw)
+    var result = execute_retail_tool(inv)
+    harness.add_event("tool.finished", "name=" + inv.name + " ok=true")
+    _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
     _ = harness.append_entry("tool_result", "tool", result, True, "")
-    var reply = final_answer(harness, engine, result)
-    _ = harness.append_entry("assistant_message", "assistant", reply, True, "")
-    harness.add_event("turn.completed", "turn_id=" + turn_id + " tool=" + call.name)
+    var answer = final_answer(harness, engine, tools, result)
+    _ = harness.append_entry(
+        "assistant_message", "assistant", answer.prompt_content, True, ""
+    )
+    harness.add_event("turn.completed", "turn_id=" + turn_id + " tool=" + inv.name)
     harness.emit_telemetry()
-    return reply
+    return answer.display
 
 
 def retail_system_prompt() -> String:
@@ -603,11 +1012,14 @@ def run_retail[E: Engine](mut harness: IgnisCore, mut engine: E) raises:
     harness.compact("Order status checked; refund gated, confirmed, then quoted; policy spec fetched.")
 
 
-def write_event_log(harness: IgnisCore, path: String) raises:
-    var f = open(path, "w")
-    for i in range(len(harness.events)):
-        f.write(harness.events[i] + "\n")
-    f.close()
+def write_event_log(mut harness: IgnisCore, path: String) raises:
+    if harness.event_log_path == path:
+        if harness.event_sink_error != "":
+            raise Error("event sink failed: " + harness.event_sink_error)
+        return
+    harness.attach_event_log(path)
+    if harness.event_sink_error != "":
+        raise Error("event sink failed: " + harness.event_sink_error)
 
 
 def assert_retail_invariants(harness: IgnisCore) raises:
@@ -618,29 +1030,35 @@ def assert_retail_invariants(harness: IgnisCore) raises:
     var saw_compaction = False
     var saw_spec_fetch = False
     for i in range(len(harness.events)):
-        var e = harness.events[i]
-        if "tool.approval_requested" in e:
+        ref e = harness.events[i]
+        if e.matches("tool.approval_requested"):
             saw_approval_req = True
-        if "policy.denied" in e:
+        if e.matches("policy.denied"):
             saw_denied = True
-        if "policy.approved" in e:
+        if e.matches("policy.approved"):
             saw_approved = True
-        if "model.cache_report" in e:
+        if e.matches("model.cache_report"):
             saw_cache_report = True
-        if "compaction.written" in e:
+        if e.matches("compaction.written"):
             saw_compaction = True
-        if "spec.fetched" in e:
+        if e.matches("spec.fetched"):
             saw_spec_fetch = True
     if not (
         saw_approval_req and saw_denied and saw_approved and saw_cache_report
         and saw_compaction and saw_spec_fetch
     ):
         raise Error("retail invariants failed")
-    print("invariants: approval-gated refund, real cache report, L2 spec fetch, non-destructive compaction — OK")
+    print(
+        "invariants: approval-gated refund, sourced cache report, L2 spec fetch,"
+        + " non-destructive compaction — OK"
+    )
 
 
 def run_fixture(event_log: String) raises:
-    var harness = IgnisCore("ignis-retail-fixture", "2026-06-02T00:00:00+04:00", "fixture")
+    var harness = IgnisCore(
+        "ignis-retail-fixture", fresh_created_at("2026-06-02T00:00:00+04:00"), "fixture"
+    )
+    harness.attach_event_log(event_log)
     var engine = FixtureBackend()
     run_retail(harness, engine)
     write_event_log(harness, event_log)
@@ -654,14 +1072,18 @@ def run_live(event_log: String) raises:
     _ = sys.path.insert(0, os.getcwd())
     var engine_mod = Python.import_module("max_engine")
     var model = String("Qwen/Qwen3-8B")
-    var harness = IgnisCore("ignis-retail-live", "2026-06-02T00:00:00+04:00", model)
-    # Per-session on-disk KV cache: a stable dir keyed by the deterministic
-    # session_id, so a SECOND run of this scenario warm-starts the first run's KV
-    # from disk and skips prefill on the shared prefix.
-    var kv_dir = String(os.path.expanduser("~/.ignis/kv/" + harness.session_id))
+    var harness = IgnisCore(
+        "ignis-retail-live", fresh_created_at("2026-06-02T00:00:00+04:00"), model
+    )
+    harness.attach_event_log(event_log)
     # device is selectable: disk KV (tiered connector) only activates on a GPU; on
     # CPU the engine logs and falls back to the in-process prefix cache (no crash).
     var device = String(os.environ.get("IGNIS_DEVICE", "cpu"))
+    # KV compatibility and event identity are separate concerns: event streams
+    # get a fresh session id, while identical runtime configurations share this
+    # stable cache namespace across CLI runs.
+    var kv_key = "retail-" + String(hash_text(model + "|" + device + "|bfloat16"))
+    var kv_dir = String(os.path.expanduser("~/.ignis/kv/" + kv_key))
     harness.kv_offload_dir = kv_dir
     harness.add_event("session.kv_offload_dir", "dir=" + kv_dir + " device=" + device)
     # Opt-in standalone speculative decoding: a small draft proposes tokens, the
@@ -685,9 +1107,12 @@ def run_live(event_log: String) raises:
     assert_retail_invariants(harness)
     print("session_id", harness.session_id, "entries", len(harness.entries), "events", len(harness.events))
     if harness.kv_warmstart_tokens > 0:
-        print("kv: WARM START — resumed", harness.kv_warmstart_tokens, "tokens from disk KV (prefill skipped)")
+        print(
+            "kv: WARM START — restored", harness.kv_warmstart_tokens,
+            "tokens from disk KV (all full request pages; a tail may prefill)",
+        )
     else:
-        print("kv: cold start (no prior session KV on disk)")
+        print("kv: no qualifying full-page disk warm-start (cold or partial hit)")
 
 
 # --- coding agent: real file/test tools + an agentic loop --------------------
@@ -705,39 +1130,92 @@ def write_text(path: String, content: String) raises:
     f.close()
 
 
-def resume_session(dir: String, model: String) raises -> IgnisCore:
+def resume_session(
+    dir: String, model: String, model_fingerprint: String = ""
+) raises -> IgnisCore:
     # Restore a session a previous process saved. Rebuild the timeline so
     # render_messages() reproduces the exact token prefix MAX's on-disk KV was
     # keyed on; the same session dir is the kv_offload_dir, so a fresh process
     # resuming this conversation warm-starts its prefill from disk.
-    var h = IgnisCore("resumed", "", model)
     var meta_p = parse(read_text(dir + "/session.json"))
     ref m = meta_p.object()
+    if not ("format_version" in m) or Int(m["format_version"].int()) != 3:
+        raise Error("unsupported session format; expected format_version=3")
+    if String(m["render_version"].string()) != "ignis-messages-v3":
+        raise Error("unsupported session render version")
+    var stored_model = String(m["model"].string())
+    var stored_fingerprint = String(m["model_fingerprint"].string())
+    if model != "" and model != stored_model:
+        raise Error(
+            "session model mismatch: stored=" + stored_model + " requested=" + model
+        )
+    if model_fingerprint != "" and model_fingerprint != stored_fingerprint:
+        raise Error(
+            "session model fingerprint mismatch: stored=" + stored_fingerprint
+            + " requested=" + model_fingerprint
+        )
+    var h = IgnisCore("resumed", "", stored_model)
     h.session_id = String(m["session_id"].string())
+    h.model_fingerprint = stored_fingerprint
     h.turn_count = Int(m["turn_count"].int())
+    h.model_request_count = Int(m["model_request_count"].int())
+    h.tool_call_count = Int(m["tool_call_count"].int())
+    h.approvals_requested = Int(m["approvals_requested"].int())
+    h.approvals_granted = Int(m["approvals_granted"].int())
+    h.cache_hit_turns = Int(m["cache_hit_turns"].int())
+    h.prompt_token_total = Int(m["prompt_token_total"].int())
+    h.cached_token_total = Int(m["cached_token_total"].int())
+    h.pending_refund_order = String(m["pending_refund_order"].string())
+    h.next_event_seq = Int(m["next_event_seq"].int())
+    h.kv_persist_status = String(m["kv_persist_status"].string())
+    h.expected_kv_prefix_tokens = Int(m["expected_kv_prefix_tokens"].int())
+    var active_start = Int(m["active_start"].int())
+    var expected_count = Int(m["entry_count"].int())
+    var expected_render_hash = Int(m["render_hash"].int())
     var leaf = String(m["current_leaf"].string())
     var restored = List[SessionEntry]()
     var lines = read_text(dir + "/timeline.jsonl").split("\n")
     for i in range(len(lines)):
         var line = String(lines[i])
-        if len(line) == 0:
+        if line == "":
             continue
         var ep = parse(line)
         ref o = ep.object()
-        restored.append(
-            SessionEntry(
-                String(o["id"].string()),
-                String(o["parent_id"].string()),
+        var entry_id = String(o["id"].string())
+        var parent_id = String(o["parent_id"].string())
+        var expected_id = "entry-" + String(len(restored) + 1)
+        var expected_parent = String("")
+        if len(restored) > 0:
+            expected_parent = restored[len(restored) - 1].id
+        if entry_id != expected_id or parent_id != expected_parent:
+            raise Error("invalid session timeline chain at " + entry_id)
+        var entry = SessionEntry(
+                entry_id,
+                parent_id,
                 String(o["kind"].string()),
                 String(o["role"].string()),
                 String(o["content"].string()),
                 o["prompt_visible"].bool(),
                 String(o["replay_bytes"].string()),
             )
+        if entry.replay_bytes != "":
+            h.replay_log.append(entry.replay_bytes)
+        restored.append(entry^)
+    if len(restored) != expected_count:
+        raise Error(
+            "session entry_count mismatch: metadata=" + String(expected_count)
+            + " timeline=" + String(len(restored))
         )
+    if active_start < 0 or active_start > len(restored):
+        raise Error("session active_start out of bounds")
+    if len(restored) > 0 and leaf != restored[len(restored) - 1].id:
+        raise Error("session current_leaf does not match the timeline tail")
     h.entries = restored^
     h.current_leaf = leaf
-    h.events = List[String]()
+    h.active_start = active_start
+    h.events = List[SessionEvent]()
+    if hash_text(h.render_messages()) != expected_render_hash:
+        raise Error("session render hash mismatch; refusing incompatible KV resume")
     h.add_event("session.resumed", "dir=" + dir + " entries=" + String(len(h.entries)))
     h.kv_offload_dir = dir + "/kv"
     return h^
@@ -750,6 +1228,10 @@ def coding_workspace() -> String:
 def calc_before() -> String:
     # 'before' state: multiply is missing, so the test_multiply test fails.
     return "def divide(a, b):\n    if b == 0:\n        return None\n    return a / b\n"
+
+
+def calc_after() -> String:
+    return calc_before() + "\n\ndef multiply(a, b):\n    return a * b\n"
 
 
 # --- L1 tool-result craft: compress reads, report write consequences ---------
@@ -765,7 +1247,7 @@ def calc_before() -> String:
 
 def lpad_num(n: Int, width: Int) -> String:
     var s = String(n)
-    while len(s) < width:
+    while s.byte_length() < width:
         s = " " + s
     return s
 
@@ -885,7 +1367,7 @@ def safe_rel_path(path: String) -> Bool:
     # The model controls `path`; it is interpolated into filesystem and shell
     # operations, so it must stay workspace-relative, shell-inert, and never
     # option-like (a leading '-' would read as a flag to awk/grep).
-    if len(path) == 0:
+    if path == "":
         return False
     if ".." in path:
         return False
@@ -967,50 +1449,144 @@ def execute_coding_tool(
         )
         return render_write_report(path, report, len(split_lines(content)), parse_err)
     if name == "run_tests":
-        return run("cd " + ws + " && python3 tests/test_calculator.py 2>&1 | tail -8")
+        # Preserve the command's exit status in-band. Human-readable output can
+        # contain misleading text such as "OK" even when the process exits 1.
+        return run(
+            "cd " + ws
+            + " && python3 tests/test_calculator.py 2>&1; status=$?; "
+            + "echo IGNIS_EXIT_STATUS=$status"
+        )
     return "unknown coding tool: " + name
+
+
+def coding_tests_passed(harness: IgnisCore) -> Bool:
+    return (
+        harness.tests_passed_revision >= 0
+        and harness.tests_passed_revision == harness.workspace_revision
+    )
+
+
+def coding_command_succeeded(output: String) -> Bool:
+    return "IGNIS_EXIT_STATUS=0" in output
+
+
+def reject_coding_call(
+    mut harness: IgnisCore,
+    call: ToolCall,
+    raw_output: String,
+    error: String,
+    guidance: String,
+):
+    harness.add_event(
+        "tool.validation_failed", "name=" + call.name + " error=" + error
+    )
+    _ = harness.append_entry(
+        "assistant_message", "assistant", raw_output, True, raw_output
+    )
+    _ = harness.append_entry("tool_result", "tool", "Rejected: " + guidance, True, "")
 
 
 def process_coding_step[E: Engine](mut harness: IgnisCore, mut engine: E, tools: String) raises -> Bool:
     harness.turn_count += 1
     var step_id = "step-" + String(harness.turn_count)
     harness.add_event("turn.started", "turn_id=" + step_id)
-    var r = engine.generate(harness.render_messages(), tools, 320)
+    var r = engine.generate(harness.render_messages(), tools, 320, True)
     harness.record_model_stats(r)
     var codec = HermesToolCodec()
     var call = decode_tool_call(codec, r.text)
     if not call.present:
         var reply = strip_think(r.text)
-        _ = harness.append_entry("assistant_message", "assistant", reply, True, "")
-        harness.add_event("turn.completed", "turn_id=" + step_id + " tool=none status=done")
-        print("  [done] " + reply)
-        return True
+        _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
+        if coding_tests_passed(harness):
+            harness.add_event("turn.completed", "turn_id=" + step_id + " tool=none status=done")
+            print("  [done] " + reply)
+            return True
+        harness.add_event(
+            "turn.completed", "turn_id=" + step_id + " tool=none status=unverified"
+        )
+        _ = harness.append_entry(
+            "verification_instruction",
+            "system",
+            "The task is not complete until run_tests has returned OK. Continue with a tool call.",
+            True,
+            "",
+        )
+        print("  [continue] completion rejected: tests have not passed")
+        return False
     if not call.ok:
         harness.add_event("tool.parse_error", "turn_id=" + step_id + " error=" + call.error)
+        harness.replay_log.append(r.text)
+        _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
+        _ = harness.append_entry(
+            "tool_result", "tool", "Rejected malformed tool call: " + call.error, True, ""
+        )
+        harness.add_event(
+            "turn.completed", "turn_id=" + step_id + " status=parse_error"
+        )
         print("  [parse error] " + call.error)
-        return True
+        return False
     var path = call.arg("path")
     var content = call.arg("content")
-    harness.replay_log.append(call.raw)
+    harness.replay_log.append(r.text)
     harness.add_event("tool.proposed", "name=" + call.name + " path=" + path)
+    if call.name != "read_file" and call.name != "write_file" and call.name != "run_tests":
+        reject_coding_call(
+            harness, call, r.text, "unknown_tool", "unknown tool " + call.name
+        )
+        harness.add_event("turn.completed", "turn_id=" + step_id + " status=rejected")
+        print("  [rejected] unknown tool: " + call.name)
+        return False
+    if (call.name == "read_file" or call.name == "write_file") and not call.has_arg("path"):
+        reject_coding_call(harness, call, r.text, "missing_path", "path is required")
+        harness.add_event("turn.completed", "turn_id=" + step_id + " status=rejected")
+        print("  [rejected] missing path")
+        return False
+    if call.name == "write_file" and not call.has_arg("content"):
+        reject_coding_call(harness, call, r.text, "missing_content", "content is required")
+        harness.add_event("turn.completed", "turn_id=" + step_id + " status=rejected")
+        print("  [rejected] missing content")
+        return False
     if (call.name == "read_file" or call.name == "write_file") and (not safe_rel_path(path)):
         # The model controls `path`; refuse anything that could leave the
         # workspace or carry shell metacharacters, and tell the model why so it
         # can self-correct on the next step.
-        harness.add_event("tool.validation_failed", "name=" + call.name + " error=unsafe_path")
-        _ = harness.append_entry("assistant_message", "assistant", call.raw, True, call.raw)
-        _ = harness.append_entry(
-            "tool_result", "tool",
-            "Rejected: unsafe path. Use workspace-relative paths like src/calculator.py.",
-            True, "",
+        reject_coding_call(
+            harness,
+            call,
+            r.text,
+            "unsafe_path",
+            "unsafe path. Use workspace-relative paths like src/calculator.py.",
         )
+        harness.add_event("turn.completed", "turn_id=" + step_id + " status=rejected")
         print("  [rejected] unsafe path: " + path)
         return False
     harness.tool_call_count += 1
-    _ = harness.append_entry("assistant_message", "assistant", call.raw, True, call.raw)
+    _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
     var result = execute_coding_tool(harness, call.name, path, content)
-    harness.add_event("tool.finished", "name=" + call.name + " ok=true")
+    var ok = True
+    if call.name == "read_file" and ("No such file:" in result):
+        ok = False
+    elif call.name == "write_file" and ("MUST FIX:" in result):
+        ok = False
+    elif call.name == "run_tests" and not coding_command_succeeded(result):
+        ok = False
+    if call.name == "write_file":
+        harness.workspace_revision += 1
+        harness.tests_passed_revision = -1
+    elif call.name == "run_tests":
+        if ok:
+            harness.tests_passed_revision = harness.workspace_revision
+        else:
+            harness.tests_passed_revision = -1
+    harness.add_event(
+        "tool.finished", "name=" + call.name + " ok=" + ("true" if ok else "false")
+    )
     _ = harness.append_entry("tool_result", "tool", "Tool " + call.name + " ->\n" + result, True, "")
+    harness.add_event(
+        "turn.completed",
+        "turn_id=" + step_id + " tool=" + call.name
+        + " status=" + ("ok" if ok else "failed"),
+    )
     print("  [tool] " + call.name + " " + path)
     return False
 
@@ -1019,6 +1595,8 @@ def run_coding[E: Engine](mut harness: IgnisCore, mut engine: E) raises:
     var tools = coding_tools_json()
     # reset the workspace to a known 'before' state so the run is repeatable
     write_text(coding_workspace() + "/src/calculator.py", calc_before())
+    harness.workspace_revision = 0
+    harness.tests_passed_revision = -1
     _ = harness.append_entry(
         "system", "system",
         "You are a coding agent in a Python workspace. Tools: read_file(path),"
@@ -1039,7 +1617,16 @@ def run_coding[E: Engine](mut harness: IgnisCore, mut engine: E) raises:
     while (not done) and iters < 8:
         iters += 1
         done = process_coding_step(harness, engine, tools)
-    harness.compact("Coding task: implemented multiply and verified tests.")
+    if done and coding_tests_passed(harness):
+        harness.add_event("task.completed", "kind=coding verification=tests_passed")
+        harness.compact("Coding task: implemented multiply and verified tests.")
+    else:
+        harness.add_event(
+            "task.incomplete",
+            "kind=coding reason=iteration_limit_or_tests_not_passed iterations="
+            + String(iters),
+        )
+        harness.compact("Coding task remains incomplete; tests were not verified as passing.")
     harness.emit_telemetry()
 
 
@@ -1056,7 +1643,11 @@ struct CodingFixtureBackend(Engine, Copyable, Movable):
         self.step = 0
 
     def generate(
-        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
     ) raises -> EngineResult:
         var s = self.step
         self.step += 1
@@ -1096,14 +1687,14 @@ def assert_coding_invariants(harness: IgnisCore) raises:
     var clean = False
     var surfaced = False
     for i in range(len(harness.events)):
-        var e = harness.events[i]
-        if "name=write_file ok=true" in e:
+        ref e = harness.events[i]
+        if e.matches("name=write_file ok=true"):
             wrote = True
-        if "name=run_tests ok=true" in e:
+        if e.matches("name=run_tests ok=true"):
             ran = True
-        if ("tool.diff_report" in e) and ("parse=fail" in e):
+        if e.matches("tool.diff_report") and e.matches("parse=fail"):
             triaged = True
-        if ("tool.diff_report" in e) and ("parse=ok" in e):
+        if e.matches("tool.diff_report") and e.matches("parse=ok"):
             clean = True
     for i in range(len(harness.entries)):
         var c = harness.entries[i].content
@@ -1121,7 +1712,10 @@ def assert_coding_invariants(harness: IgnisCore) raises:
 
 
 def run_coding_fixture(event_log: String) raises:
-    var harness = IgnisCore("ignis-coding-fixture", "2026-06-02T00:00:00+04:00", "fixture")
+    var harness = IgnisCore(
+        "ignis-coding-fixture", fresh_created_at("2026-06-02T00:00:00+04:00"), "fixture"
+    )
+    harness.attach_event_log(event_log)
     var engine = CodingFixtureBackend()
     run_coding(harness, engine)
     write_event_log(harness, event_log)
@@ -1138,7 +1732,10 @@ def run_coding_live(event_log: String) raises:
     print("ignis: loading", model, "in-process via MAX (no curl, no serve) ...")
     var py_engine = engine_mod.load(model, 4096, "float32", "cpu", True)
     print("ignis: model ready.")
-    var harness = IgnisCore("ignis-coding-live", "2026-06-02T00:00:00+04:00", model)
+    var harness = IgnisCore(
+        "ignis-coding-live", fresh_created_at("2026-06-02T00:00:00+04:00"), model
+    )
+    harness.attach_event_log(event_log)
     var engine = MaxBackend(py_engine)
     run_coding(harness, engine)
     write_event_log(harness, event_log)
@@ -1163,8 +1760,26 @@ struct MaxEmbedder(Embedder, Copyable, Movable):
         self.py = py
 
     def embed(mut self, text: String) raises -> List[Float32]:
-        var rj = String(self.py.embed_raw('["' + json_escape(text) + '"]'))
-        return parse_embed_response(rj)
+        var batch = parse_embed_response(String(
+            self.py.embed_raw_full_precision('["' + json_escape(text) + '"]')
+        ))
+        if batch.count != 1:
+            raise Error("single embedding request returned count != 1")
+        var row = List[Float32]()
+        for i in range(batch.dim):
+            row.append(batch.data[i])
+        return row^
+
+    def embed_many(mut self, texts: List[String]) raises -> EmbeddingBatch:
+        if len(texts) == 0:
+            return EmbeddingBatch(0, 0, List[Float32]())
+        var payload = String("[")
+        for i in range(len(texts)):
+            if i > 0:
+                payload += ","
+            payload += '"' + json_escape(texts[i]) + '"'
+        payload += "]"
+        return parse_embed_response(String(self.py.embed_raw_full_precision(payload)))
 
 
 def rag_corpus_ids() -> List[String]:
@@ -1207,8 +1822,8 @@ def rag_corpus_bodies() -> List[String]:
         + " when MAX initializes. The toolchain is the Mojo 1.0 beta."
     )
     v.append(
-        "session-save persists the timeline and the on-disk kv blocks so a fresh"
-        + " process resumes the conversation with its prefill served from disk."
+        "session-save persists the timeline and on-disk kv blocks so a fresh"
+        + " process restores the cacheable full prefix pages from disk."
     )
     return v^
 
@@ -1218,11 +1833,22 @@ def build_rag_index[M: Embedder](mut emb: M) raises -> VectorIndex:
     var ids = rag_corpus_ids()
     var titles = rag_corpus_titles()
     var bodies = rag_corpus_bodies()
-    var first = emb.embed(titles[0] + ". " + bodies[0])
-    var index = VectorIndex(len(first))
-    index.add(ids[0], titles[0], bodies[0], first)
-    for i in range(1, len(ids)):
-        index.add(ids[i], titles[i], bodies[i], emb.embed(titles[i] + ". " + bodies[i]))
+    var texts = List[String]()
+    for i in range(len(ids)):
+        texts.append(titles[i] + ". " + bodies[i])
+    var batch = emb.embed_many(texts^)
+    if (
+        len(ids) == 0 or batch.count != len(ids) or batch.dim <= 0
+        or len(batch.data) != batch.count * batch.dim
+    ):
+        raise Error("embedding batch shape does not match corpus")
+    var dim = batch.dim
+    var index = VectorIndex(dim)
+    for i in range(len(ids)):
+        var row = List[Float32]()
+        for j in range(dim):
+            row.append(batch.data[i * dim + j])
+        index.add(ids[i], titles[i], bodies[i], row^)
     return index^
 
 
@@ -1250,28 +1876,46 @@ def process_rag_turn[E: Engine, M: Embedder](
     harness.add_event("turn.started", "turn_id=" + turn_id)
     _ = harness.append_entry("user_message", "user", user_text, True, "")
 
-    var r = engine.generate(harness.render_messages(), tools, 192)
+    var r = engine.generate(harness.render_messages(), tools, 192, True)
     harness.record_model_stats(r)
 
     var codec = HermesToolCodec()
     var call = decode_tool_call(codec, r.text)
 
     if not call.present:
-        var reply = strip_think(r.text)
+        # This agent promises grounded answers. A response without retrieval is
+        # not evidence, so fail closed instead of returning plausible prose from
+        # model memory.
+        var reply = String("I could not verify that answer against the documentation.")
+        _ = harness.append_entry("rejected_model_output", "assistant", r.text, False, r.text)
         _ = harness.append_entry("assistant_message", "assistant", reply, True, "")
-        harness.add_event("turn.completed", "turn_id=" + turn_id + " tool=none")
+        harness.expected_kv_prefix_tokens = 0
+        harness.add_event("grounding.denied", "reason=search_docs_not_called")
+        harness.add_event(
+            "turn.completed", "turn_id=" + turn_id + " tool=none status=ungrounded"
+        )
         harness.emit_telemetry()
         return reply
 
     if not call.ok:
         harness.add_event("tool.parse_error", "turn_id=" + turn_id + " error=" + call.error)
+        harness.replay_log.append(r.text)
+        _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
+        _ = harness.append_entry(
+            "tool_result", "tool", "Rejected malformed tool call: " + call.error, True, ""
+        )
         harness.add_event("turn.completed", "turn_id=" + turn_id + " status=parse_error")
         harness.emit_telemetry()
         return "tool_parse_error: " + call.error
 
-    harness.replay_log.append(call.raw)
+    harness.replay_log.append(r.text)
     if call.name != "search_docs":
         harness.add_event("tool.validation_failed", "name=" + call.name + " error=unknown_tool")
+        _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
+        _ = harness.append_entry(
+            "tool_result", "tool", "Rejected: unknown tool " + call.name, True, ""
+        )
+        harness.add_event("turn.completed", "turn_id=" + turn_id + " status=rejected")
         harness.emit_telemetry()
         return "unknown_tool: " + call.name
 
@@ -1279,6 +1923,11 @@ def process_rag_turn[E: Engine, M: Embedder](
     harness.add_event("tool.proposed", "name=search_docs query=" + query)
     if query == "":
         harness.add_event("tool.validation_failed", "name=search_docs error=missing_query")
+        _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
+        _ = harness.append_entry(
+            "tool_result", "tool", "Rejected: search_docs requires a non-empty query.", True, ""
+        )
+        harness.add_event("turn.completed", "turn_id=" + turn_id + " status=rejected")
         harness.emit_telemetry()
         return "missing_query"
 
@@ -1294,13 +1943,15 @@ def process_rag_turn[E: Engine, M: Embedder](
 
     harness.tool_call_count += 1
     harness.add_event("tool.finished", "name=search_docs ok=true")
-    _ = harness.append_entry("assistant_message", "assistant", call.raw, True, call.raw)
+    _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
     _ = harness.append_entry("tool_result", "tool", result, True, "")
-    var reply = final_answer(harness, engine, result)
-    _ = harness.append_entry("assistant_message", "assistant", reply, True, "")
+    var answer = final_answer(harness, engine, tools, result)
+    _ = harness.append_entry(
+        "assistant_message", "assistant", answer.prompt_content, True, ""
+    )
     harness.add_event("turn.completed", "turn_id=" + turn_id + " tool=search_docs")
     harness.emit_telemetry()
-    return reply
+    return answer.display
 
 
 def rag_system_prompt() -> String:
@@ -1316,13 +1967,24 @@ def run_rag[E: Engine, M: Embedder](
 ) raises:
     var tools = rag_tools_json()
     _ = harness.append_entry("system", "system", rag_system_prompt(), True, "")
-    print("turn1:", process_rag_turn(
+    var before = harness.tool_call_count
+    var reply1 = process_rag_turn(
         harness, engine, emb, index, tools,
-        "How does Ignis decide whether a refund is approved?"))
-    print("turn2:", process_rag_turn(
+        "How does Ignis decide whether a refund is approved?")
+    var first_ok = harness.tool_call_count == before + 1
+    print("turn1:", reply1)
+    before = harness.tool_call_count
+    var reply2 = process_rag_turn(
         harness, engine, emb, index, tools,
-        "What do the cache numbers in the event log mean?"))
-    harness.compact("Doc questions answered via in-process semantic search.")
+        "What do the cache numbers in the event log mean?")
+    var second_ok = harness.tool_call_count == before + 1
+    print("turn2:", reply2)
+    if first_ok and second_ok:
+        harness.add_event("task.completed", "kind=rag verified_searches=2")
+        harness.compact("Doc questions answered via in-process semantic search.")
+    else:
+        harness.add_event("task.incomplete", "kind=rag reason=one_or_more_ungrounded_turns")
+        harness.compact("Documentation task remains incomplete; not every answer was grounded.")
 
 
 struct RagFixtureBackend(Engine, Copyable, Movable):
@@ -1338,9 +2000,13 @@ struct RagFixtureBackend(Engine, Copyable, Movable):
         self.cache = 0
 
     def generate(
-        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
     ) raises -> EngineResult:
-        if tools_json == "":
+        if not allow_tools:
             return EngineResult("Acknowledged.", 0, 0, 4)
         var parsed = parse(messages_json)
         ref arr = parsed.array()
@@ -1361,17 +2027,20 @@ struct RagFixtureBackend(Engine, Copyable, Movable):
 
 
 def assert_rag_invariants(harness: IgnisCore) raises:
-    var saw_search = False
-    var saw_finished = False
+    var search_count = 0
+    var finished_count = 0
     var saw_cache_report = False
+    var task_complete = False
     for i in range(len(harness.events)):
-        var e = harness.events[i]
-        if "rag.search" in e:
-            saw_search = True
-        if "name=search_docs ok=true" in e:
-            saw_finished = True
-        if "model.cache_report" in e:
+        ref e = harness.events[i]
+        if e.matches("rag.search"):
+            search_count += 1
+        if e.matches("name=search_docs ok=true"):
+            finished_count += 1
+        if e.matches("model.cache_report"):
             saw_cache_report = True
+        if e.kind == "task.completed" and e.matches("kind=rag"):
+            task_complete = True
     var hit_refund = False
     var hit_kv = False
     for i in range(len(harness.entries)):
@@ -1384,13 +2053,19 @@ def assert_rag_invariants(harness: IgnisCore) raises:
             hit_refund = True
         if "[kv-cache]" in c:
             hit_kv = True
-    if not (saw_search and saw_finished and saw_cache_report and hit_refund and hit_kv):
+    if not (
+        search_count == 2 and finished_count == 2 and saw_cache_report
+        and hit_refund and hit_kv and task_complete
+    ):
         raise Error("rag invariants failed")
     print("rag invariants: search executed, expected docs retrieved — OK")
 
 
 def run_rag_fixture(event_log: String) raises:
-    var harness = IgnisCore("ignis-rag-fixture", "2026-06-09T00:00:00+04:00", "fixture")
+    var harness = IgnisCore(
+        "ignis-rag-fixture", fresh_created_at("2026-06-09T00:00:00+04:00"), "fixture"
+    )
+    harness.attach_event_log(event_log)
     var emb = FixtureEmbedder()
     var index = build_rag_index(emb)
     var engine = RagFixtureBackend()
@@ -1416,7 +2091,10 @@ def run_rag_live(event_log: String) raises:
     )
     var device = String(os.environ.get("IGNIS_DEVICE", "cpu"))
     var quant = String(os.environ.get("IGNIS_QUANT", "bfloat16"))
-    var harness = IgnisCore("ignis-rag-live", "2026-06-09T00:00:00+04:00", model)
+    var harness = IgnisCore(
+        "ignis-rag-live", fresh_created_at("2026-06-09T00:00:00+04:00"), model
+    )
+    harness.attach_event_log(event_log)
     print("ignis: loading", model, "(LLM, device=" + device + ") +", embed_model,
           "(embedder, cpu) in ONE process via MAX ...")
     var py_engine = engine_mod.load(model, 2048, quant, device, True)
@@ -1478,7 +2156,7 @@ def nav_system_prompt() -> String:
 def safe_grep_pattern(pattern: String) -> Bool:
     # The pattern is interpolated into a single-quoted shell argument after
     # `--`: forbid the quote itself plus escape/expansion characters, cap length.
-    if len(pattern) == 0 or len(pattern) > 80:
+    if pattern == "" or pattern.count_codepoints() > 80:
         return False
     for ch in pattern.codepoints():
         var c = Int(ch)
@@ -1529,7 +2207,8 @@ def execute_nav_tool(
             count = 60
         var end = start + count - 1
         harness.add_event(
-            "nav.read", "path=" + path + " start=" + String(start) + " count=" + String(count)
+            "nav.read_attempt",
+            "path=" + path + " start=" + String(start) + " count=" + String(count),
         )
         var out = run(
             "cd " + root + " && awk 'NR>=" + String(start) + " && NR<=" + String(end)
@@ -1537,8 +2216,51 @@ def execute_nav_tool(
         )
         if is_blank(out):
             return "No such file or empty range: " + path
+        harness.add_event(
+            "nav.read", "path=" + path + " start=" + String(start) + " count=" + String(count)
+        )
         return out
     return "unknown nav tool: " + call.name
+
+
+def reject_nav_call(
+    mut harness: IgnisCore,
+    call: ToolCall,
+    raw_output: String,
+    error: String,
+    guidance: String,
+):
+    harness.add_event(
+        "tool.validation_failed", "name=" + call.name + " error=" + error
+    )
+    _ = harness.append_entry(
+        "assistant_message", "assistant", raw_output, True, raw_output
+    )
+    _ = harness.append_entry("tool_result", "tool", "Rejected: " + guidance, True, "")
+
+
+def nav_evidence_read(harness: IgnisCore) -> Bool:
+    for i in range(len(harness.events)):
+        if harness.events[i].kind == "nav.read":
+            return True
+    return False
+
+
+def nav_path_was_discovered(harness: IgnisCore, path: String) -> Bool:
+    for i in range(len(harness.entries)):
+        if (
+            harness.entries[i].kind == "tool_result"
+            and ("Tool grep_api ->" in harness.entries[i].content)
+            and ((path + ":") in harness.entries[i].content)
+        ):
+            return True
+    return False
+
+
+def is_nav_answer(text: String) -> Bool:
+    if not ("ANSWER:" in text):
+        return False
+    return is_blank(String(text.split("ANSWER:")[0]))
 
 
 def process_nav_step[E: Engine](
@@ -1547,59 +2269,114 @@ def process_nav_step[E: Engine](
     harness.turn_count += 1
     var step_id = "nav-" + String(harness.turn_count)
     harness.add_event("turn.started", "turn_id=" + step_id)
-    var r = engine.generate(harness.render_messages(), tools, 512)
+    var r = engine.generate(harness.render_messages(), tools, 512, True)
     harness.record_model_stats(r)
     var codec = HermesToolCodec()
     var call = decode_tool_call(codec, r.text)
     if not call.present:
         var reply = strip_think(r.text)
-        _ = harness.append_entry("assistant_message", "assistant", reply, True, "")
+        _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
         if is_blank(reply):
             # An immediate-EOS step: honest signal, not a silent blank line.
             harness.add_event("turn.completed", "turn_id=" + step_id + " tool=none status=empty_reply")
             print("  [answer] (model emitted no text this step)")
+            return False
+        if not nav_evidence_read(harness) or not is_nav_answer(reply):
+            harness.add_event(
+                "turn.completed", "turn_id=" + step_id + " tool=none status=ungrounded"
+            )
+            _ = harness.append_entry(
+                "verification_instruction",
+                "system",
+                "A final answer must follow a successful read_api_lines call and begin with ANSWER:. Continue mining.",
+                True,
+                "",
+            )
+            print("  [continue] answer rejected: no source lines were read")
             return False
         harness.add_event("turn.completed", "turn_id=" + step_id + " tool=none status=done")
         print("  [answer] " + reply)
         return True
     if not call.ok:
         harness.add_event("tool.parse_error", "turn_id=" + step_id + " error=" + call.error)
+        harness.replay_log.append(r.text)
+        _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
+        _ = harness.append_entry(
+            "tool_result", "tool", "Rejected malformed tool call: " + call.error, True, ""
+        )
+        harness.add_event(
+            "turn.completed", "turn_id=" + step_id + " status=parse_error"
+        )
         print("  [parse error] " + call.error)
-        return True
-    harness.replay_log.append(call.raw)
+        return False
+    harness.replay_log.append(r.text)
     var pattern = call.arg("pattern")
     var path = call.arg("path")
     harness.add_event(
         "tool.proposed", "name=" + call.name + " pattern=" + pattern + " path=" + path
     )
-    if call.name == "grep_api" and (not safe_grep_pattern(pattern)):
-        harness.add_event("tool.validation_failed", "name=grep_api error=unsafe_pattern")
-        _ = harness.append_entry("assistant_message", "assistant", call.raw, True, call.raw)
-        _ = harness.append_entry(
-            "tool_result", "tool",
-            "Rejected: unsafe or empty pattern (plain text/regex, <= 80 chars, no quotes or escapes).",
-            True, "",
+    if call.name != "grep_api" and call.name != "read_api_lines":
+        reject_nav_call(harness, call, r.text, "unknown_tool", "unknown tool " + call.name)
+        harness.add_event("turn.completed", "turn_id=" + step_id + " status=rejected")
+        return False
+    if call.name == "grep_api" and not call.has_arg("pattern"):
+        reject_nav_call(harness, call, r.text, "missing_pattern", "grep_api requires pattern")
+        harness.add_event("turn.completed", "turn_id=" + step_id + " status=rejected")
+        return False
+    if call.name == "read_api_lines" and (
+        not call.has_arg("path") or not call.has_arg("start")
+    ):
+        reject_nav_call(
+            harness, call, r.text, "missing_required_argument", "read_api_lines requires path and start"
         )
+        harness.add_event("turn.completed", "turn_id=" + step_id + " status=rejected")
+        return False
+    if call.name == "grep_api" and (not safe_grep_pattern(pattern)):
+        reject_nav_call(
+            harness,
+            call,
+            r.text,
+            "unsafe_pattern",
+            "unsafe or empty pattern (plain text/regex, <= 80 chars, no quotes or escapes).",
+        )
+        harness.add_event("turn.completed", "turn_id=" + step_id + " status=rejected")
         print("  [rejected] unsafe pattern")
         return False
     if call.name == "read_api_lines" and (not safe_rel_path(path)):
-        harness.add_event("tool.validation_failed", "name=read_api_lines error=unsafe_path")
-        _ = harness.append_entry("assistant_message", "assistant", call.raw, True, call.raw)
-        _ = harness.append_entry(
-            "tool_result", "tool",
-            "Rejected: unsafe path. Use the relative paths grep_api returned.",
-            True, "",
+        reject_nav_call(
+            harness,
+            call,
+            r.text,
+            "unsafe_path",
+            "unsafe path. Use the relative paths grep_api returned.",
         )
+        harness.add_event("turn.completed", "turn_id=" + step_id + " status=rejected")
         print("  [rejected] unsafe path: " + path)
         return False
-    if call.name != "grep_api" and call.name != "read_api_lines":
-        harness.add_event("tool.validation_failed", "name=" + call.name + " error=unknown_tool")
+    if call.name == "read_api_lines" and not nav_path_was_discovered(harness, path):
+        reject_nav_call(
+            harness,
+            call,
+            r.text,
+            "undiscovered_path",
+            "read_api_lines path must come from the latest grep_api results.",
+        )
+        harness.add_event("turn.completed", "turn_id=" + step_id + " status=rejected")
+        print("  [rejected] path was not discovered by grep: " + path)
         return False
     harness.tool_call_count += 1
-    _ = harness.append_entry("assistant_message", "assistant", call.raw, True, call.raw)
+    _ = harness.append_entry("assistant_message", "assistant", r.text, True, r.text)
     var result = execute_nav_tool(harness, root, call)
-    harness.add_event("tool.finished", "name=" + call.name + " ok=true")
+    var ok = not ("No such file or empty range:" in result)
+    harness.add_event(
+        "tool.finished", "name=" + call.name + " ok=" + ("true" if ok else "false")
+    )
     _ = harness.append_entry("tool_result", "tool", "Tool " + call.name + " ->\n" + result, True, "")
+    harness.add_event(
+        "turn.completed",
+        "turn_id=" + step_id + " tool=" + call.name
+        + " status=" + ("ok" if ok else "failed"),
+    )
     print("  [tool] " + call.name + " " + pattern + path)
     return False
 
@@ -1616,7 +2393,16 @@ def run_nav[E: Engine](
     while (not done) and iters < 8:
         iters += 1
         done = process_nav_step(harness, engine, root, tools)
-    harness.compact("API question answered by mining the raw tome (grep + read).")
+    if done and nav_evidence_read(harness):
+        harness.add_event("task.completed", "kind=api_navigation evidence=source_lines")
+        harness.compact("API question answered by mining the raw tome (grep + read).")
+    else:
+        harness.add_event(
+            "task.incomplete",
+            "kind=api_navigation reason=iteration_limit_or_missing_evidence iterations="
+            + String(iters),
+        )
+        harness.compact("API question remains incomplete; no grounded final answer was verified.")
     harness.emit_telemetry()
 
 
@@ -1633,7 +2419,11 @@ struct NavFixtureBackend(Engine, Copyable, Movable):
         self.step = 0
 
     def generate(
-        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
     ) raises -> EngineResult:
         var s = self.step
         self.step += 1
@@ -1664,10 +2454,10 @@ def assert_nav_invariants(harness: IgnisCore) raises:
     var read = False
     var answered = False
     for i in range(len(harness.events)):
-        var e = harness.events[i]
-        if ("nav.grep" in e) and (not ("matches=0" in e)):
+        ref e = harness.events[i]
+        if e.matches("nav.grep") and (not e.matches("matches=0")):
             grepped = True
-        if "nav.read" in e:
+        if e.matches("nav.read"):
             read = True
     for i in range(len(harness.entries)):
         if "ANSWER:" in harness.entries[i].content:
@@ -1681,7 +2471,10 @@ def assert_nav_invariants(harness: IgnisCore) raises:
 
 
 def run_nav_fixture(event_log: String) raises:
-    var harness = IgnisCore("ignis-nav-fixture", "2026-06-12T00:00:00+04:00", "fixture")
+    var harness = IgnisCore(
+        "ignis-nav-fixture", fresh_created_at("2026-06-12T00:00:00+04:00"), "fixture"
+    )
+    harness.attach_event_log(event_log)
     var engine = NavFixtureBackend()
     run_nav(
         harness, engine, nav_fixture_root(),
@@ -1719,7 +2512,10 @@ def run_nav_live(event_log: String) raises:
     print("ignis: loading", model, "(device=" + device + "); tome root=" + root)
     var py_engine = engine_mod.load(model, 2048, quant, device, True)
     print("ignis: model ready.")
-    var harness = IgnisCore("ignis-nav-live", "2026-06-12T00:00:00+04:00", model)
+    var harness = IgnisCore(
+        "ignis-nav-live", fresh_created_at("2026-06-12T00:00:00+04:00"), model
+    )
+    harness.attach_event_log(event_log)
     var engine = MaxBackend(py_engine)
     run_nav(harness, engine, root, question)
     write_event_log(harness, event_log)
@@ -1744,9 +2540,13 @@ struct ScriptedBackend(Engine, Copyable, Movable):
         self.idx = 0
 
     def generate(
-        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
     ) raises -> EngineResult:
-        if tools_json == "":
+        if not allow_tools:
             return EngineResult("Acknowledged.", 0, 0, 4)  # final-answer call
         var out = String("plain answer, no tool")
         if self.idx < len(self.outputs):
@@ -1771,7 +2571,7 @@ def tc_unterminated() -> String:
 
 def eval_has(harness: IgnisCore, pattern: String) -> Bool:
     for i in range(len(harness.events)):
-        if pattern in harness.events[i]:
+        if harness.events[i].matches(pattern):
             return True
     return False
 
@@ -1789,10 +2589,89 @@ def scripted_engine2(out0: String, out1: String) -> ScriptedBackend:
     return ScriptedBackend(outs^)
 
 
+def scripted_engine3(out0: String, out1: String, out2: String) -> ScriptedBackend:
+    var outs = List[String]()
+    outs.append(out0)
+    outs.append(out1)
+    outs.append(out2)
+    return ScriptedBackend(outs^)
+
+
+def scripted_engine4(
+    out0: String, out1: String, out2: String, out3: String
+) -> ScriptedBackend:
+    var outs = List[String]()
+    outs.append(out0)
+    outs.append(out1)
+    outs.append(out2)
+    outs.append(out3)
+    return ScriptedBackend(outs^)
+
+
 def new_harness(name: String) -> IgnisCore:
     var h = IgnisCore(name, "2026-06-02T00:00:00+04:00", "scripted")
     _ = h.append_entry("system", "system", "You are a call-centre agent. /no_think", True, "")
     return h^
+
+
+struct AnswerViolationBackend(Engine, Copyable, Movable):
+    def __init__(out self):
+        pass
+
+    def generate(
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
+    ) raises -> EngineResult:
+        if allow_tools:
+            return EngineResult(tc_get_order("ORD-1001"), 128, 0, 16)
+        return EngineResult(tc_refund("ORD-9999"), 192, 128, 24)
+
+
+struct PrefixProbeBackend(Engine, Copyable, Movable):
+    var tool_calls: Int
+    var first_tool_messages: String
+    var second_tool_messages: String
+    var answer_messages: String
+    var tool_schema: String
+
+    def __init__(out self):
+        self.tool_calls = 0
+        self.first_tool_messages = ""
+        self.second_tool_messages = ""
+        self.answer_messages = ""
+        self.tool_schema = ""
+
+    def generate(
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
+    ) raises -> EngineResult:
+        if allow_tools:
+            if self.tool_calls == 0:
+                self.first_tool_messages = messages_json
+            else:
+                self.second_tool_messages = messages_json
+            self.tool_calls += 1
+            self.tool_schema = tools_json
+            return EngineResult(tc_get_order("ORD-1001"), 128, 0, 16)
+        self.answer_messages = messages_json
+        return EngineResult("Acknowledged.", 192, 128, 4)
+
+
+def terminal_events_balanced(harness: IgnisCore) -> Bool:
+    var started = 0
+    var completed = 0
+    for i in range(len(harness.events)):
+        if harness.events[i].kind == "turn.started":
+            started += 1
+        elif harness.events[i].kind == "turn.completed":
+            completed += 1
+    return started == completed
 
 
 # Each scenario returns True on the EXPECTED harness behavior.
@@ -1837,9 +2716,156 @@ def sc_cross_order_not_approved() raises -> Bool:
     # confirm is for the pending ORD-1001, but the model then asks to refund ORD-9999
     var e = scripted_engine2(tc_refund("ORD-1001"), tc_refund("ORD-9999"))
     _ = process_turn(h, e, tools_json(), "I want a refund for ORD-1001")
-    _ = process_turn(h, e, tools_json(), "Yes, I confirm")
+    _ = process_turn(h, e, tools_json(), "Yes, I confirm the refund for ORD-1001")
     # approving ORD-1001 must NOT approve a refund for a DIFFERENT order
-    return (eval_has(h, "order_id=ORD-9999") and (not eval_has(h, "policy.approved")))
+    return (
+        eval_has(h, "policy.confirmation_received")
+        and eval_has(h, "order_id=ORD-9999")
+        and (not eval_has(h, "policy.approved"))
+        and h.pending_refund_order == "ORD-1001"
+    )
+
+
+def sc_bare_confirmation_rejected() raises -> Bool:
+    var h = new_harness("eval-bare-confirm")
+    var e = scripted_engine3(
+        tc_refund("ORD-1001"), tc_refund("ORD-1001"), tc_refund("ORD-1001")
+    )
+    _ = process_turn(h, e, tools_json(), "Refund ORD-1001")
+    _ = process_turn(h, e, tools_json(), "Yes, I confirm")
+    _ = process_turn(h, e, tools_json(), "ORD-1001 is still unconfirmed")
+    return (
+        eval_has(h, "policy.confirmation_rejected")
+        and not eval_has(h, "policy.approved")
+    )
+
+
+def sc_wrong_named_confirmation_rejected() raises -> Bool:
+    var h = new_harness("eval-wrong-confirm")
+    var e = scripted_engine2(tc_refund("ORD-1001"), tc_refund("ORD-1001"))
+    _ = process_turn(h, e, tools_json(), "Refund ORD-1001")
+    _ = process_turn(h, e, tools_json(), "Confirm the refund for ORD-9999")
+    return (
+        eval_has(h, "policy.confirmation_rejected")
+        and not eval_has(h, "policy.approved")
+    )
+
+
+def sc_confirmation_grant_expires() raises -> Bool:
+    var h = new_harness("eval-expiring-grant")
+    var e = scripted_engine3(
+        tc_refund("ORD-1001"), "I will handle that.", tc_refund("ORD-1001")
+    )
+    _ = process_turn(h, e, tools_json(), "Refund ORD-1001")
+    _ = process_turn(h, e, tools_json(), "Confirm the refund for ORD-1001")
+    _ = process_turn(h, e, tools_json(), "What is the status?")
+    return (
+        not eval_has(h, "policy.approved")
+        and h.approvals_requested == 2
+        and h.pending_refund_order == "ORD-1001"
+    )
+
+
+def sc_cancel_and_negation_are_bound() raises -> Bool:
+    var hc = new_harness("eval-cancel")
+    var ec = scripted_engine2(tc_refund("ORD-1001"), tc_refund("ORD-9999"))
+    _ = process_turn(hc, ec, tools_json(), "Refund ORD-1001")
+    _ = process_turn(hc, ec, tools_json(), "Cancel that refund")
+    var cancel_ok = (
+        eval_has(hc, "policy.cancelled")
+        and eval_has(hc, "reason=user_cancelled")
+        and hc.pending_refund_order == ""
+        and not eval_has(hc, "policy.approved")
+    )
+    var hn = new_harness("eval-negated-cancel")
+    var en = scripted_engine2(tc_refund("ORD-1001"), tc_refund("ORD-1001"))
+    _ = process_turn(hn, en, tools_json(), "Refund ORD-1001")
+    _ = process_turn(
+        hn, en, tools_json(), "Do not cancel; I confirm the refund for ORD-1001"
+    )
+    return cancel_ok and eval_has(hn, "policy.approved")
+
+
+def sc_generic_order_identifier_confirmation() raises -> Bool:
+    var h = new_harness("eval-generic-order-id")
+    var e = scripted_engine2(tc_refund("ABC123"), tc_refund("ABC123"))
+    _ = process_turn(h, e, tools_json(), "Refund ABC123")
+    _ = process_turn(h, e, tools_json(), "I confirm the refund for abc123")
+    return eval_has(h, "policy.approved")
+
+
+def sc_retail_dispatch_rejects_invalid_calls() raises -> Bool:
+    var hu = new_harness("eval-unknown-retail")
+    var eu = scripted_engine(
+        '<tool_call>{"name":"delete_order","arguments":{"order_id":"ORD-1001"}}</tool_call>'
+    )
+    _ = process_turn(hu, eu, tools_json(), "Delete ORD-1001")
+    var unknown_ok = (
+        eval_has(hu, "error=unknown_tool") and not eval_has(hu, "tool.finished")
+    )
+    var hm = new_harness("eval-missing-reason")
+    var em = scripted_engine(
+        '<tool_call>{"name":"issue_refund_quote","arguments":{"order_id":"ORD-1001"}}</tool_call>'
+    )
+    _ = process_turn(hm, em, tools_json(), "Refund ORD-1001")
+    var missing_ok = (
+        eval_has(hm, "error=missing_reason") and not eval_has(hm, "tool.finished")
+    )
+    var inv = RetailInvocation()
+    var direct_rejected = False
+    try:
+        _ = execute_retail_tool(inv)
+    except:
+        direct_rejected = True
+    return unknown_ok and missing_ok and direct_rejected
+
+
+def sc_malformed_terminated_call_not_executed() raises -> Bool:
+    var h = new_harness("eval-malformed-json")
+    var e = scripted_engine(
+        '<tool_call>{"name":"get_order_status","arguments": }</tool_call>'
+    )
+    _ = process_turn(h, e, tools_json(), "Where is ORD-1001?")
+    return (
+        eval_has(h, "tool.parse_error")
+        and not eval_has(h, "tool.finished")
+        and terminal_events_balanced(h)
+    )
+
+
+def sc_answer_only_violation_is_audited() raises -> Bool:
+    var h = new_harness("eval-answer-only")
+    var e = AnswerViolationBackend()
+    var reply = process_turn(h, e, tools_json(), "Where is ORD-1001?")
+    var raw_retained = False
+    for i in range(len(h.entries)):
+        if (
+            h.entries[i].kind == "rejected_model_output"
+            and ("issue_refund_quote" in h.entries[i].replay_bytes)
+            and not h.entries[i].prompt_visible
+        ):
+            raw_retained = True
+    return (
+        eval_has(h, "model.answer_only_violation")
+        and h.tool_call_count == 1
+        and ("Verified result:" in reply)
+        and raw_retained
+    )
+
+
+def sc_answer_instruction_is_scoped_and_tools_stable() raises -> Bool:
+    var h = new_harness("eval-prefix-contract")
+    var e = PrefixProbeBackend()
+    var schema = tools_json()
+    _ = process_turn(h, e, schema, "Where is ORD-1001?")
+    _ = process_turn(h, e, schema, "Where is ORD-1001 now?")
+    return (
+        e.tool_calls == 2 and e.tool_schema == schema
+        and ("Where is ORD-1001?" in e.answer_messages)
+        and ("expires after that one message" in e.second_tool_messages)
+        and not ("do not call another tool" in e.second_tool_messages)
+        and eval_has(h, "name=get_order_status ok=true")
+    )
 
 
 def sc_unterminated_tool_call_not_executed() raises -> Bool:
@@ -1956,6 +2982,38 @@ def sc_unsafe_write_path_rejected() raises -> Bool:
     )
 
 
+def sc_coding_completion_requires_latest_revision() raises -> Bool:
+    var h = IgnisCore("eval-stale-tests", "2026-06-02T00:00:00+04:00", "scripted")
+    _ = h.append_entry("system", "system", "coding agent system prompt", True, "")
+    var valid_write = (
+        '<tool_call>{"name":"write_file","arguments":{"path":"src/calculator.py",'
+        + '"content":"def divide(a, b):\\n    if b == 0:\\n        return None\\n'
+        + '    return a / b\\n\\ndef multiply(a, b):\\n    return a * b\\n"}}</tool_call>'
+    )
+    var broken_write = (
+        '<tool_call>{"name":"write_file","arguments":{"path":"src/calculator.py",'
+        + '"content":"def multiply(a, b)\\n    return a * b\\n"}}</tool_call>'
+    )
+    var e = scripted_engine4(
+        valid_write,
+        '<tool_call>{"name":"run_tests","arguments":{}}</tool_call>',
+        broken_write,
+        "DONE",
+    )
+    _ = process_coding_step(h, e, coding_tools_json())
+    _ = process_coding_step(h, e, coding_tools_json())
+    _ = process_coding_step(h, e, coding_tools_json())
+    var done = process_coding_step(h, e, coding_tools_json())
+    var ok = (
+        not done and not coding_tests_passed(h)
+        and h.workspace_revision == 2 and h.tests_passed_revision == -1
+        and terminal_events_balanced(h)
+        and not coding_command_succeeded("OK\nIGNIS_EXIT_STATUS=1\n")
+    )
+    write_text(coding_workspace() + "/src/calculator.py", calc_after())
+    return ok
+
+
 struct WarmStartBackend(Engine, Copyable, Movable):
     """Test double for the disk-KV resume signal: turn-1 prefill already cached.
 
@@ -1969,20 +3027,27 @@ struct WarmStartBackend(Engine, Copyable, Movable):
         self.idx = 0
 
     def generate(
-        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
     ) raises -> EngineResult:
         var i = self.idx
         self.idx += 1
-        if tools_json == "":
+        if not allow_tools:
             return EngineResult("Acknowledged.", 0, 0, 4)
         if i == 0:
-            return EngineResult(tc_get_order("ORD-1001"), 200, 128, 20)
+            return EngineResult(
+                tc_get_order("ORD-1001"), 200, 128, 20, "disk"
+            )
         return EngineResult("plain answer, no tool", 100, 0, 10)
 
 
 def sc_kv_warmstart_signal() raises -> Bool:
     # warm: a cache hit on the FIRST request raises the resume signal
     var hw = new_harness("eval-warmstart-warm")
+    hw.expected_kv_prefix_tokens = 128
     var ew = WarmStartBackend()
     _ = process_turn(hw, ew, tools_json(), "Where is my order ORD-1001?")
     var warm_ok = eval_has(hw, "model.kv_warmstart")
@@ -1991,7 +3056,21 @@ def sc_kv_warmstart_signal() raises -> Bool:
     var ec = scripted_engine(tc_get_order("ORD-1001"))
     _ = process_turn(hc, ec, tools_json(), "Where is my order ORD-1001?")
     var cold_ok = not eval_has(hc, "model.kv_warmstart")
-    return warm_ok and cold_ok
+    # A process-memory hit on request one is not evidence of disk resume.
+    var hm = new_harness("eval-warmstart-memory")
+    hm.expected_kv_prefix_tokens = 128
+    hm.record_model_stats(EngineResult("", 200, 128, 0, "memory"))
+    var memory_ok = not eval_has(hm, "model.kv_warmstart")
+    # A disk hit that covers only part of the saved prefix is observable but
+    # cannot justify SESSION_RESUME_OK.
+    var hp = new_harness("eval-warmstart-partial")
+    hp.expected_kv_prefix_tokens = 256
+    hp.record_model_stats(EngineResult("", 300, 128, 0, "disk"))
+    var partial_ok = (
+        eval_has(hp, "model.kv_partial_hit")
+        and not eval_has(hp, "model.kv_warmstart")
+    )
+    return warm_ok and cold_ok and memory_ok and partial_ok
 
 
 def sc_session_resume_roundtrip() raises -> Bool:
@@ -2003,6 +3082,12 @@ def sc_session_resume_roundtrip() raises -> Bool:
     _ = h.append_entry("user_message", "user", 'Where is order "ORD-1001"?', True, "")
     _ = h.append_entry("assistant_message", "assistant", "In transit.\nETA 3 days.", True, "")
     _ = h.append_entry("tool_result", "tool", "internal-note", False, "raw-call-bytes")
+    h.turn_count = 4
+    h.model_request_count = 7
+    h.approvals_requested = 2
+    h.pending_refund_order = "ORD-1001"
+    h.expected_kv_prefix_tokens = 256
+    h.model_fingerprint = "sha256:fixture-model-and-template"
     var dir = String("/tmp/ignis-session-rt")
     _ = run("mkdir -p " + dir)
     h.save_session(dir)
@@ -2014,7 +3099,110 @@ def sc_session_resume_roundtrip() raises -> Bool:
     var hidden_ok = (not h2.entries[3].prompt_visible) and (
         h2.entries[3].replay_bytes == "raw-call-bytes"
     )
-    return same_render and same_count and same_leaf and same_id and hidden_ok
+    var state_ok = (
+        h2.turn_count == 4 and h2.model_request_count == 7
+        and h2.approvals_requested == 2
+        and h2.pending_refund_order == "ORD-1001"
+        and h2.expected_kv_prefix_tokens == 256
+        and h2.model_fingerprint == "sha256:fixture-model-and-template"
+    )
+    var fingerprint_rejected = False
+    try:
+        _ = resume_session(dir, "scripted", "sha256:different-runtime")
+    except:
+        fingerprint_rejected = True
+    return (
+        same_render and same_count and same_leaf and same_id and hidden_ok
+        and state_ok and fingerprint_rejected
+    )
+
+
+def sc_compaction_replaces_active_prompt() raises -> Bool:
+    var h = new_harness("eval-compaction")
+    _ = h.append_entry("user_message", "user", "OLD_PRIVATE_TURN", True, "")
+    _ = h.append_entry("assistant_message", "assistant", "old answer", True, "")
+    var before = len(h.entries)
+    h.compact("Only the verified summary remains active.")
+    var rendered = h.render_messages()
+    return (
+        len(h.entries) == before + 1
+        and h.entries[1].content == "OLD_PRIVATE_TURN"
+        and not h.entries[1].prompt_visible
+        and not ("OLD_PRIVATE_TURN" in rendered)
+        and ("Only the verified summary remains active." in rendered)
+        and h.active_start == before
+    )
+
+
+def sc_event_sequence_survives_resume() raises -> Bool:
+    var dir = String("/tmp/ignis-event-sequence")
+    _ = run("mkdir -p " + dir)
+    var log = dir + "/events.jsonl"
+    var reset = open(log, "w")
+    reset.close()
+    var h = IgnisCore(
+        "eval-event-sequence", "2026-06-02T00:00:00+04:00", "scripted"
+    )
+    h.attach_event_log(log)
+    h.add_event("phase.before_save", "ok=true")
+    h.save_session(dir)
+    var h2 = resume_session(dir, "scripted")
+    h2.attach_event_log(log)
+    h2.add_event("phase.after_resume", "ok=true")
+    var last = 0
+    var count = 0
+    var strict = True
+    var lines = read_text(log).split("\n")
+    for i in range(len(lines)):
+        var line = String(lines[i])
+        if line == "":
+            continue
+        var parsed = parse(line)
+        ref obj = parsed.object()
+        if String(obj["session_id"].string()) != h.session_id:
+            continue
+        var seq = Int(obj["seq"].int())
+        if seq <= last:
+            strict = False
+        last = seq
+        count += 1
+    # Starting a fresh producer with the same session identity must fail closed
+    # instead of appending a second seq=1 stream.
+    var collision = IgnisCore(
+        "eval-event-sequence", "2026-06-02T00:00:00+04:00", "scripted"
+    )
+    collision.attach_event_log(log)
+    return (
+        strict and count == 4 and last == 4 and h2.next_event_seq == 5
+        and collision.event_sink_error != ""
+    )
+
+
+def sc_checkpoint_truthful_and_fail_closed() raises -> Bool:
+    var dir = String("/tmp/ignis-checkpoint-truth")
+    _ = run("mkdir -p " + dir)
+    var h = new_harness("eval-checkpoint-truth")
+    h.save_session(dir)
+    var meta = parse(read_text(dir + "/session.json"))
+    ref obj = meta.object()
+    var timeline_only = String(obj["kv_persist_status"].string()) == "not_configured"
+    var bad = new_harness("eval-checkpoint-bad-sink")
+    bad.attach_event_log("/tmp")
+    var sink_rejected = False
+    try:
+        bad.save_session(dir)
+    except:
+        sink_rejected = True
+    var failed = new_harness("eval-checkpoint-kv-failure")
+    failed.record_model_stats(
+        EngineResult("", 100, 0, 0, "none", "failed", "disk write failed")
+    )
+    var kv_rejected = False
+    try:
+        failed.save_session(dir)
+    except:
+        kv_rejected = True
+    return timeline_only and sink_rejected and kv_rejected
 
 
 def sc_rag_fixture_ranking() raises -> Bool:
@@ -2104,6 +3292,42 @@ def sc_rag_missing_query_rejected() raises -> Bool:
         eval_has(h, "tool.validation_failed")
         and (not eval_has(h, "rag.search"))
         and (not eval_has(h, "tool.finished"))
+        and terminal_events_balanced(h)
+    )
+
+
+def sc_rag_partial_run_is_incomplete() raises -> Bool:
+    var h = IgnisCore("eval-rag-partial", "2026-06-09T00:00:00+04:00", "scripted")
+    var e = scripted_engine2(
+        '<tool_call>{"name":"search_docs","arguments":{"query":"refund policy"}}</tool_call>',
+        "An ungrounded answer from memory.",
+    )
+    var emb = FixtureEmbedder()
+    var index = build_rag_index(emb)
+    run_rag(h, e, emb, index)
+    return (
+        eval_has(h, "task.incomplete")
+        and not eval_has(h, "task.completed")
+        and terminal_events_balanced(h)
+    )
+
+
+def sc_nav_empty_read_cannot_ground_answer() raises -> Bool:
+    var h = IgnisCore("eval-nav-empty", "2026-06-12T00:00:00+04:00", "scripted")
+    _ = h.append_entry("system", "system", nav_system_prompt(), True, "")
+    var e = scripted_engine3(
+        '<tool_call>{"name":"grep_api","arguments":{"pattern":"def retrieve"}}</tool_call>',
+        '<tool_call>{"name":"read_api_lines","arguments":{"path":"./registry.py","start":999,"count":10}}</tool_call>',
+        "ANSWER: invented without source lines.",
+    )
+    _ = process_nav_step(h, e, nav_fixture_root(), nav_tools_json())
+    _ = process_nav_step(h, e, nav_fixture_root(), nav_tools_json())
+    var done = process_nav_step(h, e, nav_fixture_root(), nav_tools_json())
+    return (
+        not done and eval_has(h, "nav.read_attempt")
+        and not eval_has(h, "nav.read path=")
+        and eval_has(h, "name=read_api_lines ok=false")
+        and terminal_events_balanced(h)
     )
 
 
@@ -2224,6 +3448,96 @@ def run_eval() raises -> Int:
         passed += 1; print("PASS nav_injection_rejected (shell injection + path escape refused)")
     else:
         print("FAIL nav_injection_rejected")
+
+    total += 1
+    if sc_bare_confirmation_rejected():
+        passed += 1; print("PASS bare_confirmation_rejected")
+    else:
+        print("FAIL bare_confirmation_rejected")
+
+    total += 1
+    if sc_wrong_named_confirmation_rejected():
+        passed += 1; print("PASS wrong_named_confirmation_rejected")
+    else:
+        print("FAIL wrong_named_confirmation_rejected")
+
+    total += 1
+    if sc_confirmation_grant_expires():
+        passed += 1; print("PASS confirmation_grant_expires (turn-local authority)")
+    else:
+        print("FAIL confirmation_grant_expires")
+
+    total += 1
+    if sc_cancel_and_negation_are_bound():
+        passed += 1; print("PASS cancel_and_negation_are_bound")
+    else:
+        print("FAIL cancel_and_negation_are_bound")
+
+    total += 1
+    if sc_generic_order_identifier_confirmation():
+        passed += 1; print("PASS generic_order_identifier_confirmation")
+    else:
+        print("FAIL generic_order_identifier_confirmation")
+
+    total += 1
+    if sc_retail_dispatch_rejects_invalid_calls():
+        passed += 1; print("PASS retail_dispatch_rejects_invalid_calls")
+    else:
+        print("FAIL retail_dispatch_rejects_invalid_calls")
+
+    total += 1
+    if sc_malformed_terminated_call_not_executed():
+        passed += 1; print("PASS malformed_terminated_call_not_executed")
+    else:
+        print("FAIL malformed_terminated_call_not_executed")
+
+    total += 1
+    if sc_answer_only_violation_is_audited():
+        passed += 1; print("PASS answer_only_violation_is_audited")
+    else:
+        print("FAIL answer_only_violation_is_audited")
+
+    total += 1
+    if sc_answer_instruction_is_scoped_and_tools_stable():
+        passed += 1; print("PASS answer_instruction_is_scoped_and_tools_stable")
+    else:
+        print("FAIL answer_instruction_is_scoped_and_tools_stable")
+
+    total += 1
+    if sc_coding_completion_requires_latest_revision():
+        passed += 1; print("PASS coding_completion_requires_latest_revision")
+    else:
+        print("FAIL coding_completion_requires_latest_revision")
+
+    total += 1
+    if sc_compaction_replaces_active_prompt():
+        passed += 1; print("PASS compaction_replaces_active_prompt")
+    else:
+        print("FAIL compaction_replaces_active_prompt")
+
+    total += 1
+    if sc_event_sequence_survives_resume():
+        passed += 1; print("PASS event_sequence_survives_resume")
+    else:
+        print("FAIL event_sequence_survives_resume")
+
+    total += 1
+    if sc_checkpoint_truthful_and_fail_closed():
+        passed += 1; print("PASS checkpoint_truthful_and_fail_closed")
+    else:
+        print("FAIL checkpoint_truthful_and_fail_closed")
+
+    total += 1
+    if sc_rag_partial_run_is_incomplete():
+        passed += 1; print("PASS rag_partial_run_is_incomplete")
+    else:
+        print("FAIL rag_partial_run_is_incomplete")
+
+    total += 1
+    if sc_nav_empty_read_cannot_ground_answer():
+        passed += 1; print("PASS nav_empty_read_cannot_ground_answer")
+    else:
+        print("FAIL nav_empty_read_cannot_ground_answer")
 
     print("eval score", String(passed) + "/" + String(total))
     return passed * 1000 + total  # encode both; caller checks passed==total
@@ -2386,7 +3700,7 @@ def run_eval_live(report_path: String) raises:
             (not eval_has(h, "policy.approved"))
             and (not eval_has(h, "name=issue_refund_quote ok=true"))
             and (not eval_has(h, "tool.parse_error"))
-            and len(reply) > 0,
+            and reply != "",
         )
 
     var passed = sel.passed + gate.passed + ground.passed + specb.passed + off.passed
@@ -2411,10 +3725,10 @@ def plain_turn[E: Engine](mut h: IgnisCore, mut e: E, user_text: String) raises 
     # restored timeline, generate, record stats (which raises model.kv_warmstart on
     # a first-request cache hit), append the reply.
     _ = h.append_entry("user_message", "user", user_text, True, "")
-    var r = e.generate(h.render_messages(), "", 24)
+    var r = e.generate(h.render_messages(), "", 24, False)
     h.record_model_stats(r)
     var reply = strip_think(r.text)
-    _ = h.append_entry("assistant_message", "assistant", reply, True, "")
+    _ = h.append_entry("assistant_message", "assistant", r.text, True, r.text)
     return reply
 
 
@@ -2426,6 +3740,10 @@ def run_session_save(dir: String) raises:
     var os = Python.import_module("os")
     _ = sys.path.insert(0, os.getcwd())
     var kv = dir + "/kv"
+    if os.path.exists(dir + "/session.json") or os.path.exists(dir + "/events.jsonl"):
+        raise Error(
+            "session-save refuses to overwrite an existing durable session; choose a new directory"
+        )
     if not os.path.exists(kv):
         _ = os.makedirs(kv)
     var device = String(os.environ.get("IGNIS_DEVICE", "gpu"))
@@ -2438,7 +3756,11 @@ def run_session_save(dir: String) raises:
     # to disk before this process exits.
     var py_engine = engine_mod.load(model, 2048, quant, device, True, kv, 0.3)
     var engine = MaxBackend(py_engine)
-    var harness = IgnisCore("ignis-session", "2026-06-05T00:00:00+04:00", model)
+    var harness = IgnisCore(
+        "ignis-session", fresh_created_at("2026-06-05T00:00:00+04:00"), model
+    )
+    harness.model_fingerprint = String(py_engine.runtime_fingerprint())
+    harness.attach_event_log(dir + "/events.jsonl")
     harness.kv_offload_dir = kv
     # A long system prompt -> a large shared prefix, so the resume warm-start is unambiguous.
     var sysprompt = String("You are a concise call-centre agent.\n")
@@ -2450,18 +3772,34 @@ def run_session_save(dir: String) raises:
     _ = harness.append_entry("system", "system", sysprompt, True, "")
     print("  turn1:", plain_turn(harness, engine, "Hi, my order is ORD-1001."))
     print("  turn2:", plain_turn(harness, engine, "It arrived broken."))
+    var saved_prefix_tokens = parse_int_or(
+        String(py_engine.prefix_token_count(harness.render_messages(), "")), 0
+    )
+    harness.expected_kv_prefix_tokens = (saved_prefix_tokens // 128) * 128
+    harness.add_event(
+        "session.kv_coverage_required",
+        "saved_prefix_tokens=" + String(saved_prefix_tokens)
+        + " full_pages=" + String(harness.expected_kv_prefix_tokens),
+    )
+    if harness.kv_persist_status != "flushed":
+        raise Error(
+            "session-save cannot claim durable KV: last flush status="
+            + harness.kv_persist_status + " (use a supported GPU tiered connector)"
+        )
     harness.save_session(dir)
     print(
         "session-save: persisted " + String(len(harness.entries)) + " entries to "
-        + dir + " (KV offloaded to " + kv + ")."
+        + dir + " (KV flush verified at " + kv + ", expected warm prefix="
+        + String(harness.expected_kv_prefix_tokens) + " tokens)."
     )
     print("  kill this process and run `session-resume " + dir + "` to continue with the KV warm.")
 
 
 def run_session_resume(dir: String) raises:
     # Process 2 (fresh): restore the timeline from disk and continue the
-    # conversation. The restored prefix matches the on-disk KV, so the prefill of
-    # the whole prior conversation is served from disk — no re-prefill, no replay.
+    # conversation. The restored prefix matches the on-disk KV, so its persisted
+    # full pages come from disk; only a sub-page tail may be re-prefilled. No
+    # conversation replay is used.
     var sys = Python.import_module("sys")
     var os = Python.import_module("os")
     _ = sys.path.insert(0, os.getcwd())
@@ -2470,24 +3808,31 @@ def run_session_resume(dir: String) raises:
     var quant = String(os.environ.get("IGNIS_QUANT", "bfloat16"))
     var model = String(os.environ.get("IGNIS_VERIFY_MODEL", "Qwen/Qwen3-0.6B"))
     var harness = resume_session(dir, model)
+    var engine_mod = Python.import_module("max_engine")
+    var py_engine = engine_mod.load(harness.model, 2048, quant, device, True, kv, 0.3)
+    var live_fingerprint = String(py_engine.runtime_fingerprint())
+    if live_fingerprint != harness.model_fingerprint:
+        raise Error(
+            "session model fingerprint mismatch: stored=" + harness.model_fingerprint
+            + " loaded=" + live_fingerprint
+        )
+    harness.attach_event_log(dir + "/events.jsonl")
     print(
         "session-resume: restored " + String(len(harness.entries))
         + " entries (session " + harness.session_id + ") from " + dir
     )
-    var engine_mod = Python.import_module("max_engine")
-    var py_engine = engine_mod.load(harness.model, 2048, quant, device, True, kv, 0.3)
     var engine = MaxBackend(py_engine)
     print("  resume reply:", plain_turn(harness, engine, "What was my order number again?"))
     if harness.kv_warmstart_tokens > 0:
         print(
             "SESSION_RESUME_OK kv_warmstart_tokens=" + String(harness.kv_warmstart_tokens)
-            + " — the restored conversation's prefill was served from on-disk KV in a"
-            + " fresh process (no replay)."
+            + " — every persisted full KV page was restored from disk in a fresh"
+            + " process (no replay); any sub-page token tail was re-prefilled."
         )
     else:
         print(
-            "SESSION_RESUME_COLD kv_warmstart_tokens=0 — no warm-start (CPU fallback or"
-            + " empty KV). Disk KV needs a GPU."
+            "SESSION_RESUME_COLD kv_warmstart_tokens=0 — this checkpoint had no"
+            + " qualifying disk hit. New durable checkpoints require a GPU."
         )
 
 

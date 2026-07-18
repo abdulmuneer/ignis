@@ -1,10 +1,10 @@
 # Policy-Conditioned Grammar Gate (airtight refund gating, in MAX's sampler)
 
-> **STATUS: VERIFIED on GPU.** A real in-process Qwen3-0.6B on one H100, three
-> turns driven by the harness's own gate logic (`GRAMMAR_GATE_OK`): the refund
-> tool is **structurally unreachable** when the gate is closed and reachable when
-> an exact confirmation opens it. Mojo/MAX `1.0.0b2.dev2026052406` /
-> `26.4.0.dev2026052406`.
+> **STATUS:** The grammar mechanism was verified with a real in-process
+> Qwen3-0.6B on one H100 (`GRAMMAR_GATE_OK`): the refund name is structurally
+> unreachable while excluded. The exact-binding, cancellation, and single-use
+> host policy is independently model-free verified by `verify_policy.py`.
+> Mojo/MAX `1.0.0b2.dev2026052406` / `26.4.0.dev2026052406`.
 
 ## What this is, and how it differs from `graph_policy_gate`
 
@@ -25,18 +25,31 @@ policy:
 - gate **open** (an explicit confirmation whose order id matches the pending one) →
   `enum: ["get_order_status", "issue_refund_quote"]`.
 
-The decision is the harness's: the same `is_confirmation` + order-id binding the
-Mojo policy uses ([grammar_gate.py](grammar_gate.py) `allowed_tools`). MAX enforces
-it. And because the order under discussion is known *before* generation, the
-order-id-bound gate is enforced pre-emptively here — not after the fact as the
-logits-processor version had to be.
+The decision is the harness's. [`policy.py`](policy.py) retains only a pending
+proposal; an approval is a turn-local grant issued when the user names that exact
+pending id and no other order id. A generic confirmation, a cross-order or mixed
+confirmation, and an identifier-prefix collision all stay closed. Cancellation
+clears the proposal. Starting another turn revokes an unconsumed grant, while
+building one request schema centrally consumes it (including through a copied
+handle), so it cannot authorize a later request; a refund result is accepted only
+if its emitted `order_id` still matches the pending id. MAX enforces the resulting
+name set.
 
 ## Files
 
 | File | Role |
 |---|---|
-| [grammar_gate.py](grammar_gate.py) | `GrammarGate`: in-process Qwen3 on GPU with `enable_structured_output`; one tool call per turn constrained to a policy-supplied name set. Plus the policy (`is_confirmation`, `allowed_tools`). |
-| [verify_grammar_gate.py](verify_grammar_gate.py) | Replays the retail turns (refund / cross-order confirm / exact confirm) driving the enum from gate state; asserts closed and cross-order cannot name the refund tool, exact-confirm can. |
+| [policy.py](policy.py) | Model-free exact-confirmation state machine and its ephemeral `ApprovalGrant`. |
+| [verify_policy.py](verify_policy.py) | Model-free checks for generic, cross-order, mixed-order, prefix-collision, cancellation, stale/copied grants, mismatched-use, and single-use behavior. |
+| [grammar_gate.py](grammar_gate.py) | `GrammarGate`: in-process Qwen3 on GPU with `enable_structured_output`; one tool call per turn constrained to a policy-supplied name set. |
+| [verify_grammar_gate.py](verify_grammar_gate.py) | Replays refund / cross-order confirmation / exact confirmation, consumes the grant into the enum, and validates the emitted refund order. |
+
+## Run the policy checks (no model, no GPU)
+
+```bash
+python examples/grammar_policy_gate/verify_policy.py
+# GRAMMAR_POLICY_OK
+```
 
 ## Run (needs a GPU)
 
@@ -48,12 +61,9 @@ VIRTUAL_ENV=/mnt/dataprocessing/venvs/ignis \
   python examples/grammar_policy_gate/verify_grammar_gate.py
 ```
 
-Verified output:
+The success marker is:
 
 ```
-A refund-requested (gate closed)          allowed=['get_order_status']                            -> name='get_order_status'
-B cross-order confirm (must stay closed)  allowed=['get_order_status']                            -> name='get_order_status'
-C exact confirm (gate opens)              allowed=['get_order_status', 'issue_refund_quote']      -> name='issue_refund_quote'
 GRAMMAR_GATE_OK | A(closed)!=refund:True B(cross-order)!=refund:True C(open)==refund:True
 ```
 
@@ -63,7 +73,9 @@ The refund tool name is constrained to the policy-allowed set by a real grammar
 engine (llguidance) inside MAX's sampler graph, reached from Ignis's in-process
 path. The **forbidden direction is airtight**: with the enum excluding
 `issue_refund_quote`, there is no byte path to it — this is the property the
-naive token suppression in `graph_policy_gate` could not guarantee.
+naive token suppression in `graph_policy_gate` could not guarantee. The separate
+model-free checks prove which turns are allowed to place that name in the enum;
+the live verifier still rejects an emitted refund whose `order_id` differs.
 
 ## What it does NOT prove, and the warts found building it
 

@@ -23,19 +23,21 @@ deterministic fixture backend runs the same harness with no model for fast CI.
 
 - Runs the model **in-process** through MAX's `PIPELINE_REGISTRY` pipeline
   (`max_engine.py`), driven from compiled Mojo (`ignis.mojo`).
-- Reports **real** KV-cache reuse from MAX's `num_cached_tokens` per turn — not a
-  fabricated estimate. Prefix caching is enabled, so multi-turn prefills are
-  genuinely reused.
+- Live backends report KV-cache reuse directly from MAX's `num_cached_tokens`;
+  deterministic fixture backends label their synthetic counters as
+  `source=synthetic_fixture`. Prefix caching is enabled in live runs.
 - Lets the **model choose tools** (function schemas in the request; no harness
   keyword pre-decision, no `tool_choice` pinning), keeps the model's **exact
-  emitted `<tool_call>` bytes** for replay, and parses them with the **EmberJSON**
+  emitted output bytes** for replay, and parses tool regions with the **EmberJSON**
   library via a typed `ToolCodec`.
-- Owns the timeline as a typed `List[SessionEntry]`, with append-only JSONL-style
-  events, non-destructive compaction, and per-turn telemetry.
+- Owns the timeline as a typed `List[SessionEntry]`, with immediately streamed
+  append-only JSONL events, non-destructive compaction, and per-turn telemetry.
 - **Resumes a conversation across process death** with the model's KV warm: it
   persists the timeline and restores it so the re-rendered prefix matches MAX's
   on-disk KV (`session-save` / `session-resume`). MAX persists KV by token prefix
-  but has no notion of a session; the harness supplies that binding.
+  but has no notion of a session; the harness supplies a versioned, model-
+  fingerprinted binding and requires full saved-page coverage before claiming a
+  warm resume.
 - Gates the sensitive refund tool behind **exact confirmation bound to the order
   id** (a stray "yes" cannot approve a different action).
 - Is generic over the backend via an `Engine` trait: `MaxBackend` (real, in
@@ -101,7 +103,11 @@ real model and the deterministic test double run identical control-plane logic
 ```mojo
 trait Engine:
     def generate(
-        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
     ) raises -> EngineResult: ...
 ```
 
@@ -121,8 +127,8 @@ the embedding model in one OS process — the `search_docs` tool never leaves it
 **Data model.** The timeline is a real `List[SessionEntry]` (a struct — not
 parallel String columns). Core types: `IgnisCore` (session state), `SessionEntry`
 (`id`, `parent_id`, `kind`, `role`, `content`, `prompt_visible`, `replay_bytes`),
-`EngineResult` (`text` + real `prompt_tokens` / `cached_tokens` /
-`generated_tokens`), and a typed, EmberJSON-backed `ToolCall`.
+`EngineResult` (`text` + real token counts, cache provenance, and KV-flush
+status), and a typed, EmberJSON-backed `ToolCall`.
 
 **Tool contract.** The model emits a Qwen/Hermes tool call inside its text:
 
@@ -132,13 +138,16 @@ parallel String columns). Core types: `IgnisCore` (session state), `SessionEntry
 </tool_call>
 ```
 
-The harness keeps the model's **exact emitted bytes** (`ToolCall.raw`,
-`replay_log`) and parses the inner JSON with **EmberJSON** via `HermesToolCodec`
+The harness keeps the model's **full exact emitted bytes** in `replay_log`
+(`ToolCall.raw` is the exact marked-up region) and parses the inner JSON with
+**EmberJSON** via `HermesToolCodec`
 — a real parser, not substring scanning. Unterminated or unparseable tool calls
 are surfaced as errors and never executed.
 
 **Policy contract.** `issue_refund_quote` is sensitive (it moves money).
-Approval is **bound to the exact pending order id**: the model proposing the tool
+Approval primitives are shared by both Mojo entry points in `ignis_policy.mojo`.
+Authority is turn-local, single-use, and **bound to the exact pending order id**:
+the model proposing the tool
 emits `tool.approval_requested` + `policy.denied` (no execution); only an
 explicit, negation-guarded confirmation whose `order_id` matches the pending one
 yields `policy.approved` and execution. A bare "yes" (e.g. inside "yesterday")
@@ -167,8 +176,9 @@ write actually produced; `read_file` returns numbered, windowed lines.
 
 - `session.*` — creation, entries appended, compaction, resume.
 - `turn.*` — turn boundaries.
-- `model.cache_report` — real `prompt_tokens` / `cached_tokens` /
-  `generated_tokens`, `source=max_num_cached_tokens` (nothing fabricated).
+- `model.cache_report` — `prompt_tokens` / `cached_tokens` / `generated_tokens`
+  with explicit provenance: `source=max_num_cached_tokens` for MAX or
+  `source=synthetic_fixture` for model-free fixtures.
 - `tool.*` — proposed, validated, approval_requested, finished, parse_error,
   diff_report (write consequences).
 - `policy.*` — denied, approved, confirmation_received.
@@ -181,39 +191,50 @@ write actually produced; `read_file` returns numbered, windowed lines.
 - Mojo 1.0 beta + MAX (the Modular toolchain). The `mojo` on your PATH must be
   this toolchain; a stale `mojo` will not compile the source. Override with
   `make build MOJO=/path/to/.venv/bin/mojo` if needed.
-- The [EmberJSON](https://github.com/bgreni/EmberJSON) library — fetched by
-  `make deps`.
+- The [EmberJSON](https://github.com/bgreni/EmberJSON) library — fetched and
+  verified at commit `3b6e012eea9056c92d0e2a9e274941fde860d7ce` by `make deps`.
 - Model weights for `Qwen/Qwen3-8B` (downloaded by MAX/Hugging Face on first run).
 
 ## Dependencies (pinned)
 
-Dependencies are declared and pinned the Mojo-native way, with
+The MAX toolchain is declared and pinned the Mojo-native way, with
 [pixi](https://pixi.sh): [`pixi.toml`](pixi.toml) is the manifest (like
-`requirements.txt`) and [`pixi.lock`](pixi.lock) pins exact builds. It pins
+`requirements.txt`) and [`pixi.lock`](pixi.lock) pins exact conda builds. It pins
 `max` (which bundles the Mojo compiler and the in-process pipeline) to the verified
-`26.4.0.dev2026052406` from Modular's channel; EmberJSON is built from the
-`third_party/` source (see below), not a managed conda package.
+`26.4.0.dev2026052406` from Modular's channel. The manifest also pins the Python
+libraries that this MAX build imports but does not declare itself (the lockfile
+is the executable environment contract). In particular, Transformers is held to
+4.x: 5.x leaves this MAX build's Pydantic model types unresolved without a
+separate PyTorch runtime. The adapter test constructs a real `MAXModelConfig` so
+that dependency break cannot hide behind test doubles. EmberJSON is not a conda package in
+this project, so the `deps` task separately checks it out at the full immutable
+commit `3b6e012eea9056c92d0e2a9e274941fde860d7ce` and verifies a clean tree.
 
 ```bash
-pixi install        # reproduce the exact toolchain + EmberJSON from pixi.lock
-pixi run test       # build + ToolCodec self-tests + behavioral eval (no model)
+pixi install        # reproduce the exact conda toolchain from pixi.lock
+pixi run test       # all model-free contracts, runnable examples, and eval
+pixi run knowledge --help  # durable local document search (no model/network)
 pixi run retail-live
 ```
 
 Both pixi and the Makefile build EmberJSON from the `third_party/` source via
 `-I third_party/EmberJSON` (the modular-community `.mojopkg` is rejected by the
-1.0-beta compiler). `pixi install && pixi run test` is verified (eval 8/8).
+1.0-beta compiler). Their shared `deps` logic repairs a clean checkout at the
+wrong revision, refuses to overwrite local changes, and verifies the exact commit
+before every build. `pixi install && pixi run test` is verified (eval 34/34).
 
 If you are not using pixi (e.g. a uv/pip MAX venv), the `Makefile` is a fallback:
-`make deps` git-clones EmberJSON into `third_party/` and passes it via `-I`, and
-you point `MOJO` at your toolchain.
+`make deps` git-clones EmberJSON into `third_party/` and passes it via `-I`.
+Activate that environment or point both `MOJO` and `PYTHON` at its executables.
 
 ## Commands
 
 ```bash
-make deps            # fetch EmberJSON into third_party/ (or: pixi install)
+make deps            # fetch/repair the exact EmberJSON commit (or: pixi run deps)
+make verify-deps     # verify the exact clean checkout without network access
 make build           # compile ./ignis (build-and-run, NOT `mojo run`)
-make test            # ToolCodec self-tests + behavioral eval (no model)
+make test            # all model-free contracts, examples, and eval
+make examples-test   # runnable banking, remote-backend, and RAG examples
 make eval            # deterministic behavioral eval suite (no model)
 make retail-fixture  # retail scenario, FixtureBackend (no model)
 make retail-live     # real in-process Qwen/Qwen3-8B retail scenario
@@ -242,10 +263,16 @@ make deps        # or: pixi install
 make test
 ```
 
-`make test` builds `ignis`, runs the EmberJSON `ToolCodec` self-tests, and runs
-the deterministic behavioral eval, asserting the runtime invariants
-(approval-gated refund, real cache report, write-diff triage, validated tool
-arguments, non-destructive compaction).
+`make test` builds `ignis`, runs the codec/vector/adapter/policy checks and three
+runnable extension examples, then runs the deterministic behavioral eval. It
+asserts the runtime invariants (approval-gated actions, source-labeled cache
+reports, write-diff triage, validated tool arguments, answer-only phases, and
+non-destructive compaction).
+
+The tracked `Model-free checks` GitHub workflow runs the same `pixi run test` on
+an arm64 macOS runner, matching the `osx-arm64` platform in `pixi.lock`. GPU and
+model-weight validations remain separate and are listed in
+[`docs/gpu-validation.md`](docs/gpu-validation.md).
 
 The deterministic eval grades the **harness** and gates CI. A second tier,
 `make eval-live`, grades the **agent**: the real model over paraphrase buckets
@@ -253,6 +280,24 @@ The deterministic eval grades the **harness** and gates CI. A second tier,
 off-script safety), scored programmatically from the typed tool calls and
 events — no LLM judge. It writes `eval_live_report.json` and always exits 0:
 model-dependent accuracy is a measurement, not a build gate.
+
+Use the model-free local document index to search `.md`, `.rst`, and `.txt`
+trees without downloading model weights or contacting a network:
+
+```bash
+pixi run knowledge index --root ./docs --db ./cache/ignis-knowledge.sqlite3
+pixi run knowledge search --root ./docs --db ./cache/ignis-knowledge.sqlite3 \
+  "approval policy" --top-k 5
+pixi run knowledge status --root ./docs --db ./cache/ignis-knowledge.sqlite3
+```
+
+[`rag_search`](examples/rag_search/README.md) persists an SQLite FTS5 index,
+applies full or scoped refreshes in one transaction, and returns root-relative
+path-and-line citations with a snapshot ID. Search is available through Python,
+Mojo, and authenticated loopback-only HTTP; indexing remains a CLI or Python
+write operation. The implementation rejects symlink escapes and unsafe paths,
+enforces file, corpus, query, and concurrency limits, and never fetches URLs or
+executes document content.
 
 Real in-process inference (loads Qwen3-8B in this process; slow on CPU):
 
@@ -313,13 +358,17 @@ third, [examples/graph_policy_gate/README.md](examples/graph_policy_gate/README.
 compiles the refund gate into the MAX graph as a Mojo custom op and enforces it
 inside a live in-process Qwen3 via `SamplingParams.logits_processors` — the
 Mojo-native frontier, built and verified. A fourth,
-[examples/grammar_policy_gate/README.md](examples/grammar_policy_gate/README.md),
-makes that enforcement *airtight* by driving MAX's own llguidance grammar from the
-policy (GPU-only). A fifth, [examples/api_navigator/README.md](examples/api_navigator/README.md),
+[grammar policy gate](examples/grammar_policy_gate/README.md), constrains
+decoding with MAX's llguidance grammar before host validation (GPU-only). A
+fifth, [examples/api_navigator/README.md](examples/api_navigator/README.md),
 is the context hierarchy's L3 escape hatch: the agent answers API questions by
 grepping a raw source tome — live, the installed `max` package itself — through
-validated, read-only tools. Three more paste-in extension sketches (banking
-policy, RAG search tool, remote backend) live alongside them.
+validated, read-only tools. Three focused, model-free extensions are also
+directly runnable: the [banking approval agent](examples/banking_agent/README.md),
+[durable local knowledge search tool](examples/rag_search/README.md), and
+[OpenAI-compatible remote backend](examples/custom_backend/README.md). Run all
+three, including their negative controls and real Mojo/Python boundaries, with
+`make examples-test`.
 
 ## Layout
 
@@ -328,13 +377,17 @@ ignis.mojo          in-process harness (timeline, Engine trait, policy, CLI)
 max_engine.py       in-process MAX inference core (PIPELINE_REGISTRY + generate_async,
                     incl. EmbedEngine: the EMBEDDINGS_GENERATION pipeline)
 ignis_json.mojo     typed ToolCall + ToolCodec trait, backed by EmberJSON
+ignis_policy.mojo   shared turn-local authority and exact-confirmation primitives
 ignis_vec.mojo      Mojo-owned vector index: Embedder trait, SIMD cosine top-k
 max_backend.mojo    standalone in-process backend (real model)
+scripts/verify_max_engine_adapter.py  model-free Python/MAX seam contracts
 docs/extensions.md  how to add tools, policies, backends, specs, and custom ops
 examples/           retail_recovery, coding_agent (live in-process),
                     api_navigator (L3: grep a raw source tome via validated tools),
                     graph_policy_gate (policy as a Mojo custom op + live logit enforcement),
-                    grammar_policy_gate (airtight policy via MAX's llguidance grammar, GPU)
+                    grammar_policy_gate (grammar-constrained policy, GPU),
+                    banking_agent, custom_backend,
+                    rag_search (durable local search + runnable fixture)
 ```
 
 ## Extending
@@ -349,7 +402,8 @@ gate, and the append-only event log.
   at this scale.** `IGNIS_DRAFT_MODEL=Qwen/Qwen3-0.6B` on a live run enables
   MAX's standalone speculative decoding (draft proposes 2 tokens, the 8B target
   verifies them in one pass; needs three Ignis-side patches to MAX 26.4, applied
-  automatically — see `_patch_speculative_support` in `max_engine.py`). On one
+  automatically — see `_patch_speculative_support` in `max_engine.py` and
+  [`docs/upstream-findings.md`](docs/upstream-findings.md)). On one
   H100 it is a net slowdown: 141.6 tok/s vs the 165.7 tok/s baseline at the real
   ~2.15-tokens/cycle acceptance, against a 212–306 tok/s synthetic-acceptance
   ceiling — each verify cycle carries ~5.5 ms of host overhead in MAX's spec
@@ -359,20 +413,27 @@ gate, and the append-only event log.
   disk-KV connector (incompatible connector requirements). MTP-proper
   (DeepSeek-style multi-token-prediction heads) is registered in this build only
   for DeepSeekV3-class checkpoints — out of reach on this hardware.
-- **Durable session resume — a real feature, validated on H100.** Not just the
+- **Durable session resume — the original path was validated on H100.** Not just the
   KV *primitive* (`scripts/verify_kv_warmstart.py` re-sends one prompt twice and
   hits disk on run 2), but a conversation **resumed across process death**:
   `./ignis session-save <dir>` holds a conversation and persists the timeline; a
   separate `./ignis session-resume <dir>` restores it and continues, with the
-  restored prefix served from the on-disk KV — `SESSION_RESUME_OK
+  full KV pages of the restored prefix served from on-disk KV — `SESSION_RESUME_OK
   kv_warmstart_tokens=1152` (9 KV pages, 127 MB on disk, a fresh process, no
-  replay). The harness half (timeline persist + byte-identical re-render) has
-  model-free CI (`sc_session_resume_roundtrip`, eval 9/9). Use the **regular**
+  replay). Since that run, acceptance was tightened to require a content-bound
+  runtime fingerprint and complete coverage of all cacheable full pages; that
+  stricter end-to-end path still needs a fresh GPU rerun. Its harness and decision
+  branches have model-free CI (`sc_session_resume_roundtrip`, eval 34/34).
+  Fingerprinting reads each weight shard on save and resume so same-sized local
+  replacement bytes cannot inherit stale KV. Use the **regular**
   tiered connector + `max_engine.py`'s post-generation flush — `use_debug_tiered_mode`
   selects a connector whose disk tier lacks `wait_for_writes`, so the flush no-ops
   and nothing is written. **GPU-gated**; on CPU Ignis logs and falls back to the
-  in-process prefix cache. The three `TieredConnector` workarounds live in
-  `_generate_async` (`max_engine.py`), each commented at the call site.
+  in-process prefix cache; `session-save` refuses to claim a durable checkpoint
+  there. The three `TieredConnector` workarounds live in
+  `_generate_async` (`max_engine.py`), each commented at the call site. The
+  reproducible GPU commands and claim boundaries are recorded in
+  [`docs/gpu-validation.md`](docs/gpu-validation.md).
 
 ## Boundaries & open questions
 
@@ -411,7 +472,7 @@ gate, and the append-only event log.
   `def` carries its strict semantics) compiles into a MAX graph and enforces the
   policy as a graph node (`make gate-op-demo`, 4/4), and — via MAX's
   `SamplingParams.logits_processors` seam — runs on a **live in-process Qwen3's
-  logits at every decode step**, making the refund tool name unformable until the
+  logits at every decode step**, suppressing the known refund-name tokenizations until the
   gate opens (`verify_live_gate.py` → `LIVE_GATE_OK`). Its kernel imports resolve
   from `extensibility` + `std.gpu.host` + `std.utils.index` on this build. Honest
   caveat: the live enforcement is naive token-id
@@ -423,7 +484,8 @@ gate, and the append-only event log.
   MAX has no notion of a conversation: it won't store your history and doesn't know a
   new process is "the same session." Ignis supplies that binding — it persists the
   timeline and re-renders it to the **byte-identical** token prefix the on-disk KV was
-  keyed on, so a fresh process warm-starts a real conversation instead of re-prefilling.
+  keyed on, so a fresh process restores the conversation's full cache pages instead
+  of re-prefilling them (a sub-page tail may still be computed).
   That binding is the novel slice; the mechanics, telemetry, GPU-gating, and CI guard
   are under *Limitations* above.
 - The retail tools and results are illustrative; the harness layer (timeline,

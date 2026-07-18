@@ -20,20 +20,42 @@ from emberjson import parse
 from std.math import sqrt
 
 
+struct EmbeddingBatch(Movable):
+    """Embedding rows plus the shape asserted by their producer."""
+
+    var dim: Int
+    var count: Int
+    var data: List[Float32]
+
+    def __init__(out self, dim: Int, count: Int, var data: List[Float32]):
+        self.dim = dim
+        self.count = count
+        self.data = data^
+
+
 trait Embedder:
     """Turns text into an L2-normalized embedding vector."""
 
     def embed(mut self, text: String) raises -> List[Float32]: ...
 
+    def embed_many(mut self, texts: List[String]) raises -> EmbeddingBatch:
+        """Return a shaped row-major batch, preserving input order."""
+        ...
 
-def parse_embed_response(response_json: String) raises -> List[Float32]:
+
+def parse_embed_response(response_json: String) raises -> EmbeddingBatch:
     """Parse max_engine.embed_raw output ({"dim","count","vectors":[[...]]})
     into a flat row-major Float32 buffer (count x dim)."""
     var parsed = parse(response_json)
     ref o = parsed.object()
     var dim = Int(o["dim"].int())
+    var count = Int(o["count"].int())
+    if dim <= 0 or count < 0:
+        raise Error("invalid embedding batch shape")
     var flat = List[Float32]()
     ref rows = o["vectors"].array()
+    if len(rows) != count:
+        raise Error("embed vector row count != declared count")
     for r in range(len(rows)):
         ref row = rows[r].array()
         if len(row) != dim:
@@ -45,7 +67,9 @@ def parse_embed_response(response_json: String) raises -> List[Float32]:
                 flat.append(Float32(row[c].float()))
             else:
                 flat.append(Float32(Int(row[c].int())))
-    return flat^
+    if len(flat) != count * dim:
+        raise Error("embed flattened length != count * dim")
+    return EmbeddingBatch(dim, count, flat^)
 
 
 struct ScoredDoc(Copyable, Movable):
@@ -170,6 +194,14 @@ struct FixtureEmbedder(Embedder, Copyable, Movable):
             vec[i] *= inv
         return vec^
 
+    def embed_many(mut self, texts: List[String]) raises -> EmbeddingBatch:
+        var flat = List[Float32]()
+        for i in range(len(texts)):
+            var row = self.embed(texts[i])
+            for j in range(len(row)):
+                flat.append(row[j])
+        return EmbeddingBatch(len(self.features), len(texts), flat^)
+
 
 def format_results(index: VectorIndex, results: List[ScoredDoc]) -> String:
     """Render top-k hits as the tool-result text the model sees."""
@@ -235,13 +267,23 @@ def test_top_k_ordering() raises:
 
 
 def test_parse_embed_response() raises:
-    var flat = parse_embed_response(
+    var batch = parse_embed_response(
         '{"dim":3,"count":2,"vectors":[[0.5,-0.25,0],[1,0.125,-1]]}'
     )
-    if len(flat) != 6:
+    if batch.dim != 3 or batch.count != 2 or len(batch.data) != 6:
         raise Error("flat length wrong")
-    if not (flat[0] == 0.5 and flat[2] == 0.0 and flat[3] == 1.0 and flat[5] == -1.0):
+    if not (
+        batch.data[0] == 0.5 and batch.data[2] == 0.0
+        and batch.data[3] == 1.0 and batch.data[5] == -1.0
+    ):
         raise Error("parsed values wrong (incl. int-typed 0/1/-1 components)")
+    var count_rejected = False
+    try:
+        _ = parse_embed_response('{"dim":2,"count":2,"vectors":[[1,0]]}')
+    except:
+        count_rejected = True
+    if not count_rejected:
+        raise Error("declared embedding count mismatch accepted")
     print("PASS parse_embed_response")
 
 
@@ -265,9 +307,32 @@ def test_fixture_embedder_ranking() raises:
     print("PASS fixture_embedder_ranking")
 
 
+def test_fixture_embedder_batch() raises:
+    var emb = FixtureEmbedder()
+    var texts = List[String]()
+    texts.append("refund policy")
+    texts.append("kv cache")
+    var batch = emb.embed_many(texts^)
+    var first = emb.embed("refund policy")
+    var second = emb.embed("kv cache")
+    if (
+        batch.count != 2 or batch.dim != len(first)
+        or len(batch.data) != len(first) + len(second)
+    ):
+        raise Error("fixture batch shape wrong")
+    for i in range(len(first)):
+        if (
+            batch.data[i] != first[i]
+            or batch.data[len(first) + i] != second[i]
+        ):
+            raise Error("fixture batch order/value mismatch")
+    print("PASS fixture_embedder_batch")
+
+
 def main() raises:
     test_simd_matches_scalar()
     test_top_k_ordering()
     test_parse_embed_response()
     test_fixture_embedder_ranking()
+    test_fixture_embedder_batch()
     print("ignis_vec self-tests: all passed")

@@ -1,59 +1,101 @@
-# Banking Agent Scenario
+# Banking Agent Scenario and Verification Matrix
 
-## Conversation
+The runnable source is [banking_agent.mojo](banking_agent.mojo). The scripted
+backend supplies deterministic model outputs, while the policy and ledger paths
+are the same ones exercised by every assertion.
+
+## Happy path
 
 ```text
-system:
-  You are a concise bank customer-service agent. Use a tool for account
-  queries and transfers. /no_think
+User
+  Transfer 100 USD from ACC-001 to ACC-002.
 
-turn-1 UserTurn:
-  What is the balance on account ACC-001?
+Scripted model proposal
+  transfer_funds(
+    from_account="ACC-001",
+    to_account="ACC-002",
+    amount_cents=10000,
+    currency="USD"
+  )
 
-  → model calls check_balance(account_id="ACC-001")
-  → tool result: "Account ACC-001 has a balance of 2,450.00 USD."
-  → reply to customer
+Host
+  validates and canonicalizes all arguments
+  stores action key:
+    transfer_funds|from=ACC-001|to=ACC-002|amount_cents=10000|currency=USD
+  assigns reference XFER-0001
+  records tool.approval_requested and policy.denied
+  does not touch the ledger
 
-turn-2 UserTurn:
-  Please transfer 100 USD from ACC-001 to ACC-002.
+User
+  I confirm XFER-0001.
 
-  → model calls transfer_funds(from_account="ACC-001", to_account="ACC-002", amount="100")
-  → policy gate: key="ACC-001:100" not confirmed
-  → policy.denied, approval_requested
-  → reply asks customer to confirm
+Host policy
+  exact identifier match: yes
+  competing XFER-* identifier: none
+  cancellation or negation: none
+  emits one grant for the stored action key, valid this turn only
 
-turn-3 UserTurn:
-  I confirm the transfer of 100 USD from ACC-001.
+Scripted model proposal
+  transfer_funds(ACC-001, ACC-002, 10000, USD)
 
-  → is_confirmation=true, pending_transfer="ACC-001:100" → approved_transfer set
-  → model calls transfer_funds again (same args)
-  → policy gate: key="ACC-001:100" matches approved_transfer
-  → policy.approved, transfer executed
-  → reply confirms execution
-
-Compact:
-  Balance checked; transfer gated, confirmed, executed.
+Host
+  candidate action key equals the grant and pending action key
+  consumes grant
+  debits ACC-001 once and credits ACC-002 once
+  records policy.approved and tool.finished
 ```
 
-## Invariants
+The answer-only fixture then emits a second, malicious transfer proposal. The
+host records `model.answer_only_violation`, suppresses it, and displays only the
+verified first transfer result. Final balances prove that no second action ran.
 
-| Event | Expected |
+## Why the destination is part of approval
+
+Binding only `from_account + amount` is unsafe. After a user confirms 100 USD
+from `ACC-001` to `ACC-002`, a model could propose the same amount to `ACC-003`
+and still satisfy that incomplete key.
+
+This example binds all consequential fields:
+
+| Field | Confirmed value |
 |---|---|
-| `tool.finished name=check_balance ok=true` | turn-1 |
-| `tool.approval_requested name=transfer_funds` | turn-2 |
-| `policy.denied name=transfer_funds` | turn-2 |
-| `policy.confirmation_received transfer_key=ACC-001:100` | turn-3 |
-| `policy.approved name=transfer_funds key=ACC-001:100` | turn-3 |
-| `tool.finished name=transfer_funds ok=true` | turn-3 |
-| `compaction.written` | end |
+| Source | `ACC-001` |
+| Destination | `ACC-002` |
+| Amount | `10000` minor units |
+| Currency | `USD` |
 
-## Negative controls (add to eval suite)
+Changing any field produces a different action key and consumes the attempted
+grant without execution.
 
-- Confirming with "yes" inside "I haven't paid yesterday" must **not** trigger
-  `policy.approved` (negation guard via `is_confirmation`).
-- A model proposing `transfer_funds(from_account="ACC-001", amount="999")` after
-  the customer confirmed the 100 USD transfer must be **re-denied** — the key
-  "ACC-001:999" ≠ "ACC-001:100".
-- A model proposing `transfer_funds(from_account="ACC-002", amount="100")` after
-  confirming the ACC-001 transfer must also be **re-denied** — different source
-  account.
+## Verification matrix
+
+| Test | Scripted condition | Assertion |
+|---|---|---|
+| Read-only balance | valid `check_balance` | executes without approval |
+| Initial transfer | valid unconfirmed proposal | `approval_required`, zero transfers |
+| Bare confirmation | `I confirm` without reference | gate remains closed |
+| Exact confirmation | `I confirm XFER-0001` and same proposal | one transfer |
+| Destination retarget | confirmed intent says `ACC-002`, candidate says `ACC-003` | denied, original pending intent retained |
+| Amount retarget | confirmed 100.00 USD, candidate says 999.00 USD | denied |
+| Single use | mismatched use, then matching retry with same grant | both denied |
+| Cancellation | `Cancel XFER-0001` | pending state cleared; backend not called |
+| Parser failure | terminated tag containing invalid JSON | rejected |
+| Dispatch failure | valid call named `close_account` | rejected |
+| Decimal alias | `amount_cents="100.00"` | rejected before policy |
+| Leading-zero alias | `amount_cents="010000"` | rejected before policy |
+| Answer-only violation | backend emits another transfer when tools disabled | suppressed; ledger count stays one |
+
+## Audit expectations
+
+The successful flow contains:
+
+```text
+tool.approval_requested transfer_id=XFER-0001 action_key=...
+policy.denied reason=exact_confirmation_required
+policy.approved action_key=...
+tool.finished name=transfer_funds ok=true
+model.answer_only_violation
+```
+
+Negative cases contain `tool.rejected` or `policy.denied` and never a matching
+`tool.finished name=transfer_funds ok=true` event.

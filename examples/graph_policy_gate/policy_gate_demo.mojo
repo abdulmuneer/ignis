@@ -7,10 +7,10 @@ four retail confirmation scenarios. For each, Ignis's host-side order-id gate
 decides whether the refund tool is allowed and encodes that as an additive logit
 mask; the graph applies the mask in-process and we check which tool token wins.
 
-The point being demonstrated: the model is made *structurally unable* to emit the
-refund tool token until the gate opens — the safety property is enforced by a
-compiled graph node during token selection, not checked after generation in host
-code. This is the constrained-decoding mechanism, in miniature, on a real custom
+The point being demonstrated: the selected refund token is suppressed until the
+gate opens — that enforcement runs in a compiled graph node during token
+selection, not checked after generation in host code. This is a
+constrained-decoding building block, in miniature, on a real custom
 op. (The decision — order-id match — stays host-side Mojo; see README for what it
 would take to move the decision in-graph and splice the mask into the model's own
 sampler.)

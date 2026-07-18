@@ -32,16 +32,47 @@ flowchart TB
     CustomOp --> Seam["SamplingParams.logits_processors"]
 ```
 
+## Runnable Reference Extensions
+
+Three runnable reference extensions have regression tests:
+
+- [`banking_agent`](../examples/banking_agent/README.md) implements a typed
+  transfer invocation, a full-action-bound single-use approval grant, and a
+  deterministic ledger. Its negative controls cover destination and amount
+  retargeting, cancellation, malformed calls, and grant reuse.
+- [`custom_backend`](../examples/custom_backend/README.md) implements the actual
+  `Engine` trait over an OpenAI-compatible endpoint. A recorded transport makes
+  schema suppression, exact tool bytes, cache provenance, and failure behavior
+  testable without a server or API key.
+- [`rag_search`](../examples/rag_search/README.md) provides persistent offline
+  document search with SQLite FTS5 indexing, transactional full and scoped
+  refreshes, and path-and-line citations. Its CLI indexes and queries the
+  corpus; Python and Mojo expose read-only search, and the optional HTTP adapter
+  binds only to loopback and requires a bearer token. The in-memory fixture
+  tests ranking and runs its answer step with `allow_tools=False`.
+
+Run all three from the repository root:
+
+```bash
+make examples-test
+# or: pixi run examples-test
+```
+
+Each README also gives the individual command and expected success marker.
+
 ## Tool Extensions
 
 The model chooses tools from the schema in `tools_json()`. The `ToolCodec`
-already decodes any `<tool_call>` into a typed `ToolCall` with EmberJSON, so a new
-tool needs only:
+decodes a `<tool_call>` envelope with EmberJSON, but decoding is not authority:
+each domain must lower it into a verified invocation before dispatch. A new tool
+needs:
 
 1. A schema entry in `tools_json()` (OpenAI function format).
-2. An execution branch in `execute_tool` (or a registry).
-3. Optional validation / policy.
-4. An eval invariant.
+2. Required-argument and semantic validation that constructs a verified
+   invocation (`RetailInvocation` is the reference).
+3. An exhaustive execution branch that rejects unverified/unknown values.
+4. Policy where the action is consequential.
+5. An eval invariant, including schema/dispatcher drift and malformed inputs.
 
 ### Example: `lookup_return_window`
 
@@ -57,10 +88,19 @@ Add the schema:
 Execute it:
 
 ```mojo
-def execute_tool(name: String, order_id: String) -> String:
-    if name == "lookup_return_window":
-        return "Order " + order_id + " has 12 days left in its return window."
-    ...
+struct ReturnWindowInvocation(Movable):
+    var order_id: String
+
+    def __init__(out self, order_id: String):
+        self.order_id = order_id
+
+def verify_return_window(call: ToolCall) raises -> ReturnWindowInvocation:
+    if call.name != "lookup_return_window" or not call.has_arg("order_id"):
+        raise Error("invalid return-window invocation")
+    return ReturnWindowInvocation(call.arg("order_id"))
+
+def execute_return_window(invocation: ReturnWindowInvocation) -> String:
+    return "Order " + invocation.order_id + " has 12 days left."
 ```
 
 The model decides when to call it; the harness parses the model's exact bytes,
@@ -89,16 +129,19 @@ for long files. Two rules for any new tool result:
 
 ## Policy Extensions
 
-Policy gates run after parsing and before execution, inside `process_turn`. They
-must emit enough events to audit both paths. The refund gate is the reference:
+Policy gates run after verification and before execution. Shared authority
+primitives live in `ignis_policy.mojo`, so the main harness and standalone
+backend cannot drift. The refund gate uses a turn-local, single-use grant:
 
 ```mojo
-if call.name == "issue_refund_quote":
-    if harness.approved_refund_order != order_id:
-        harness.add_event("tool.approval_requested", ...)
-        harness.add_event("policy.denied", "reason=requires_exact_confirmation")
-        # ... return the approval-required reply, do NOT execute
-    harness.add_event("policy.approved", "order_id=" + order_id)
+var confirmation_attempt = is_confirmation(user_text)
+var cancelled = is_cancellation(user_text)
+var grant = begin_refund_turn(user_text, pending_order)
+
+if invocation.name == "issue_refund_quote":
+    if not grant.consume(refund_action_key(invocation.order_id)):
+        # emit approval_requested + policy.denied; never execute
+        ...
 ```
 
 Good policy candidates: money-impacting actions, workspace writes, network access,
@@ -113,7 +156,11 @@ identical. Implement the trait:
 ```mojo
 trait Engine:
     def generate(
-        mut self, messages_json: String, tools_json: String, max_new_tokens: Int
+        mut self,
+        messages_json: String,
+        tools_json: String,
+        max_new_tokens: Int,
+        allow_tools: Bool,
     ) raises -> EngineResult: ...
 ```
 
@@ -146,6 +193,7 @@ The in-process RAG path mirrors the `Engine` pattern with a second trait
 ```mojo
 trait Embedder:
     def embed(mut self, text: String) raises -> List[Float32]: ...
+    def embed_many(mut self, texts: List[String]) raises -> EmbeddingBatch: ...
 ```
 
 - `MaxEmbedder` (in `ignis.mojo`) bridges to `max_engine.EmbedEngine`, a real MAX
@@ -153,6 +201,8 @@ trait Embedder:
   `PIPELINE_REGISTRY.retrieve(config, task=PipelineTask.EMBEDDINGS_GENERATION)` —
   so the embedding model shares the OS process with the LLM and the harness
   (verified: both pipelines coexist with no context conflict).
+- Corpus construction uses one `embed_many` MAX batch and the full-precision
+  compatibility response, rather than one event loop/JSON round-trip per row.
 - `FixtureEmbedder` produces deterministic keyword-feature vectors so retrieval
   behavior runs in model-free CI (`sc_rag_*` eval scenarios).
 - **Mojo owns the index**: `VectorIndex` stores vectors in a flat `Float32`
@@ -240,16 +290,16 @@ Each processor gets `inputs.logits` (a `max.driver.Buffer`, shape `(N, vocab)`)
 every decode step and mutates it in place via the numpy view
 (`inputs.logits.to_numpy()[...] = value` — indexing the Buffer directly raises
 "unsupported index type"). `max_engine.py` threads a `suppress_refund` flag into
-`SamplingParams(...)`; the example's processor drives the refund tool-name token
-logits to `-1e30` so the model is structurally unable to name the gated tool until
-the host opens the gate. The same processor can route the logits through a custom
+`SamplingParams(...)`; the example's processor drives known refund tool-name token
+logits to `-1e30`, suppressing those tokenizations until the host opens the gate.
+This is defense in depth, not structural grammar enforcement. The same processor can route the logits through a custom
 op (`model.execute(logits_buffer, mask_buffer)` + `Buffer.inplace_copy_from`) to
 keep a Mojo kernel in the live loop.
 
 **Invariants this extension must keep.**
 
-- It does **not** replace the host gate. Logit suppression enforces a coarse
-  structural rule ("no refund tool before any confirmation"); the order-id binding
+- It does **not** replace the host gate. Logit suppression adds a coarse sampling
+  constraint over known tokenizations ("discourage the refund name before confirmation"); the order-id binding
   stays in the host policy (it needs the order id the model names, which is
   post-hoc). The exact-name tool validator remains authoritative.
 - Be honest about completeness. Token-id suppression must cover case/separator
@@ -280,7 +330,8 @@ the model-visible bytes.
 (`save_session` / `resume_session`, `./ignis session-save|session-resume`) works
 because `render_messages()` is a pure function of the prompt-visible entries: a
 restored timeline reproduces the exact token prefix MAX's on-disk KV was keyed on,
-so a fresh process warm-starts instead of re-prefilling. Any timeline change that
+so a fresh process restores its cacheable full pages instead of re-prefilling them.
+Any timeline change that
 alters the rendered bytes for the same entries (a reworded system prompt,
 non-deterministic formatting, a timestamp in `content`) silently breaks the
 warm-start — correct output, lost reuse. If you extend the timeline or rendering,
@@ -289,9 +340,11 @@ it is the guard for this invariant.
 
 ## Telemetry Extensions
 
-Events are append-only JSONL-style records (`seq`, `session_id`, `kind`,
-`details`). Sinks (JSONL, SQLite, OTel) consume them and must not become the
-source of session truth. Preserve sequence numbers and kinds.
+Events are append-only JSONL records (`seq`, `session_id`, `kind`, `details`).
+`attach_event_log` streams each event as it occurs; sequence numbers continue
+across process resume from versioned session metadata. Sink failure makes a
+checkpoint fail closed. Sinks (JSONL, SQLite, OTel) consume events and must not
+become the source of session truth.
 
 ## Eval Requirements
 

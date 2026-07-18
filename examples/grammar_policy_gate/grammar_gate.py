@@ -33,6 +33,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+from policy import GET, REFUND
+
 from max.driver import DeviceSpec
 from max.pipelines import PIPELINE_REGISTRY, MAXModelConfig, PipelineConfig
 from max.pipelines.lib.model_manifest import ModelManifest
@@ -45,30 +47,6 @@ from max.pipelines.modeling.types import (
     TextGenerationRequestMessage,
     TextGenerationResponseFormat,
 )
-
-GET = "get_order_status"
-REFUND = "issue_refund_quote"
-
-
-# --- the policy: gate state -> the tool names the model is allowed to emit ----
-
-def is_confirmation(text: str) -> bool:
-    """The same coarse, negation-guarded signal the Mojo harness uses."""
-    low = text.lower()
-    if any(n in low for n in ("don't", "do not", "cannot", "can't", "won't",
-                              "not confirm", "cancel")):
-        return False
-    return any(k in low for k in ("confirm", "i approve", "go ahead",
-                                  "yes, proceed", "yes proceed"))
-
-
-def allowed_tools(approved_order: str, candidate_order: str) -> list[str]:
-    """Refund is legal only when an explicit confirmation has approved exactly
-    this order. Otherwise the enum excludes it and llguidance forbids it."""
-    if approved_order and approved_order == candidate_order:
-        return [GET, REFUND]
-    return [GET]
-
 
 class GrammarGate:
     """In-process Qwen3 with MAX structured output; one tool call per turn,

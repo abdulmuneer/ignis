@@ -8,8 +8,10 @@
 # constrained decoding: out = logits + mask, elementwise. The host computes a
 # `mask` from the exact order-id refund gate (0.0 to allow a token, a large
 # negative to forbid it); applying it in-graph drives a forbidden tool token's
-# logit to -inf so the model is structurally unable to emit it. With the gate
-# open the mask is all-zeros and logits pass through unchanged.
+# logit to -inf so that targeted token cannot be selected. With the gate open
+# the mask is all-zeros and logits pass through unchanged. Covering a live tool
+# name still requires enumerating tokenizer variants plus an authoritative host
+# validator; this op alone is not a grammar.
 #
 # AUTHORED WITH `def`, NOT `fn`: in Mojo 1.0 beta `def` carries the strict
 # semantics the old `fn` had, and MAX's own custom-op examples compile on the

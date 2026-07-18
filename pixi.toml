@@ -17,20 +17,45 @@ platforms = ["osx-arm64"]
 # introduced a Mojo change that breaks the EmberJSON source (schema.mojo), so this
 # is an exact pin, not a floor.
 max = "==26.4.0.dev2026052406"
+# MAX declares its Hugging Face downloader as an optional dependency even though
+# importing `max.pipelines` reaches it unconditionally in this pinned build.
+# Keep the default Pixi environment capable of importing the live adapter.
+huggingface_hub = ">=0.34,<2"
+requests = ">=2.32,<3"
+httpx = ">=0.27,<1"
+pydantic = ">=2.11,<3"
+pillow = ">=11,<13"
+pyzmq = ">=26,<28"
+# MAX 26.4's Pydantic model definitions are incompatible with Transformers 5.x
+# unless PyTorch is also imported; this project uses MAX, not torch, for runtime.
+transformers = ">=4.51,<5"
+llguidance = ">=1,<2"
+pydantic-settings = ">=2.10,<3"
+opentelemetry-api = ">=1.35,<2"
+opentelemetry-sdk = ">=1.35,<2"
+av = ">=14,<17"
 # EmberJSON is intentionally NOT a managed conda dependency: the modular-community
 # package ships a .mojopkg precompiled for an incompatible toolchain (the 1.0-beta
 # compiler rejects it as "newer") and it shadows any source on the include path. We
 # build EmberJSON from source instead — see the `deps` task and `-I third_party`.
 
 [tasks]
-# EmberJSON is built from source (see [dependencies]); clone it if absent. Verified
-# commit: bgreni/EmberJSON@3b6e012 (compiles with the pinned May-24 mojo compiler).
-deps = "test -d third_party/EmberJSON/emberjson || git clone --depth 1 https://github.com/bgreni/EmberJSON third_party/EmberJSON"
+# EmberJSON is built from source (see [dependencies]). Delegate checkout repair
+# and clean-tree verification to the Makefile while pinning the full commit here
+# too, so `pixi run test` and `make test` consume identical source.
+deps = "make deps EMBERJSON_COMMIT=3b6e012eea9056c92d0e2a9e274941fde860d7ce"
+verify-deps = "make verify-deps EMBERJSON_COMMIT=3b6e012eea9056c92d0e2a9e274941fde860d7ce"
 build = { cmd = "mojo build -I third_party/EmberJSON -I . ignis.mojo -o ignis", depends-on = ["deps"] }
 json-test = { cmd = "mojo build -I third_party/EmberJSON -I . ignis_json.mojo -o /tmp/ignis-json && /tmp/ignis-json", depends-on = ["deps"] }
 vec-test = { cmd = "mojo build -I third_party/EmberJSON -I . ignis_vec.mojo -o /tmp/ignis-vec && /tmp/ignis-vec", depends-on = ["deps"] }
+adapter-test = "python scripts/verify_max_engine_adapter.py"
+policy-test = { cmd = "mojo build -I third_party/EmberJSON -I . max_backend.mojo -o /tmp/ignis-backend && IGNIS_POLICY_TEST=1 /tmp/ignis-backend && python examples/grammar_policy_gate/verify_policy.py", depends-on = ["deps"] }
+examples-test = { cmd = "make examples-test MOJO=mojo PYTHON=python EMBERJSON_COMMIT=3b6e012eea9056c92d0e2a9e274941fde860d7ce", depends-on = ["deps"] }
+# Forward subcommands and flags, for example:
+# `pixi run knowledge index --root ./docs` or `pixi run knowledge search "cache"`.
+knowledge = "python examples/rag_search/knowledge_base_cli.py"
 eval = { cmd = "./ignis eval", depends-on = ["build"] }
-test = { cmd = "./ignis eval", depends-on = ["build", "json-test", "vec-test"] }
+test = { cmd = "./ignis eval", depends-on = ["build", "json-test", "vec-test", "adapter-test", "policy-test", "examples-test"] }
 retail-live = { cmd = "./ignis retail-live events.log", depends-on = ["build"] }
 coding-live = { cmd = "./ignis coding-live events.log", depends-on = ["build"] }
 rag-live = { cmd = "./ignis rag-live events.log", depends-on = ["build"] }

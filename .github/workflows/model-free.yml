@@ -1,0 +1,31 @@
+name: Model-free checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-free-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # pixi.lock currently targets osx-arm64. GitHub's macos-15 image is arm64,
+    # so CI exercises the checked-in lock without inventing an unverified Linux
+    # solve. These checks load no model and require no GPU.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: prefix-dev/setup-pixi@a09b6247153796b190642a2b53fac4241043cf6f # v0.10.0
+        with:
+          pixi-version: v0.69.0
+          frozen: true
+          cache: true
+      - name: Build and run deterministic checks
+        run: pixi run test

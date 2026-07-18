@@ -14,6 +14,7 @@ dist/
 *.log
 *.jsonl
 cache/
+.ignis-rag/
 
 # Generated MAX request bodies and local reports
 max_request.json
