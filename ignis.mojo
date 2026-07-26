@@ -1087,19 +1087,28 @@ def run_live(event_log: String) raises:
     harness.kv_offload_dir = kv_dir
     harness.add_event("session.kv_offload_dir", "dir=" + kv_dir + " device=" + device)
     # Opt-in standalone speculative decoding: a small draft proposes tokens, the
-    # target verifies them in one pass. Net slower for Qwen3-8B + 0.6B (host
-    # overhead in MAX's spec pipeline dominates at this scale) — benchmark your
-    # pair with scripts/bench_speculative.py before enabling.
+    # target verifies them in one pass. IGNIS_GREEDY=1 selects deterministic
+    # decoding and MAX's cheaper greedy verification path; stochastic decoding
+    # retains distribution-preserving residual rejection.
     var draft = String(os.environ.get("IGNIS_DRAFT_MODEL", ""))
+    var greedy = String(os.environ.get("IGNIS_GREEDY", "")) == "1"
+    if greedy:
+        harness.add_event("model.sampling", "mode=greedy top_k=1 temperature=0")
     if draft != "":
         harness.add_event(
             "model.speculative",
-            "method=standalone draft=" + draft + " num_speculative_tokens=2",
+            "method=standalone draft=" + draft + " num_speculative_tokens=2 rejection="
+            + ("greedy" if greedy else "residual"),
         )
-        print("ignis: speculative decoding ON (draft=" + draft + ", k=2)")
+        print(
+            "ignis: speculative decoding ON (draft=" + draft + ", k=2, rejection="
+            + ("greedy" if greedy else "residual") + ")"
+        )
     print("ignis: loading", model, "in-process via MAX (no curl, no serve);")
     print("       device=" + device, "on-disk KV at", kv_dir, "(disk KV activates on GPU)")
-    var py_engine = engine_mod.load(model, 2048, "bfloat16", device, True, kv_dir, 0.9, False, draft, 2)
+    var py_engine = engine_mod.load(
+        model, 2048, "bfloat16", device, True, kv_dir, 0.9, False, draft, 2, greedy
+    )
     print("ignis: model ready.")
     var engine = MaxBackend(py_engine)
     run_retail(harness, engine)

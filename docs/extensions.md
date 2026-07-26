@@ -179,10 +179,13 @@ Engine]` is generic, so nothing else changes.
 **Engine-level option — speculative decoding.** `MaxBackend`'s engine accepts a
 `draft_model` (env `IGNIS_DRAFT_MODEL` on live runs): MAX's standalone
 speculative decoding, where the draft proposes tokens and the target verifies
-them in one pass. It needs three Ignis-side patches to MAX 26.4 (applied
-automatically; see `_patch_speculative_support` in `max_engine.py`) and is
-**measured net-slower** for Qwen3-8B + 0.6B on H100 — benchmark your pair with
-`scripts/bench_speculative.py` before enabling. Spec mode keeps real
+them in one pass. It needs three correctness backports plus a guarded grouped
+pinned-D2H candidate for MAX 26.4 (applied automatically; see
+`_patch_speculative_support` in `max_engine.py`). On `retail-live`,
+`IGNIS_GREEDY=1` pairs deterministic request sampling with greedy verification;
+otherwise residual rejection preserves stochastic semantics. The historical
+H100 run predated the D2H change and used an unmatched scheduler baseline, so
+rerun `scripts/bench_speculative.py` before enabling. Spec mode keeps real
 `num_cached_tokens` telemetry but forfeits the tiered disk-KV connector.
 
 ## Embedder / Retrieval Extensions (the second in-process pipeline)

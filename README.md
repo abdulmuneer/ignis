@@ -398,17 +398,25 @@ gate, and the append-only event log.
 
 ## Limitations
 
-- **Speculative decoding (standalone draft) is opt-in and measured net-slower
-  at this scale.** `IGNIS_DRAFT_MODEL=Qwen/Qwen3-0.6B` on a live run enables
-  MAX's standalone speculative decoding (draft proposes 2 tokens, the 8B target
-  verifies them in one pass; needs three Ignis-side patches to MAX 26.4, applied
-  automatically — see `_patch_speculative_support` in `max_engine.py` and
-  [`docs/upstream-findings.md`](docs/upstream-findings.md)). On one
-  H100 it is a net slowdown: 141.6 tok/s vs the 165.7 tok/s baseline at the real
-  ~2.15-tokens/cycle acceptance, against a 212–306 tok/s synthetic-acceptance
-  ceiling — each verify cycle carries ~5.5 ms of host overhead in MAX's spec
-  pipeline, which exceeds what the cheap draft (540 tok/s alone) saves.
-  Reproduce with `scripts/bench_speculative.py`. Speculative mode keeps real
+- **Standalone speculative decoding remains opt-in pending a post-change GPU
+  rerun.** `IGNIS_DRAFT_MODEL=Qwen/Qwen3-0.6B` enables a two-token draft.
+  The pinned MAX build needs three correctness backports and one guarded
+  D2H batching candidate: Ignis queues its small speculative outputs into
+  reusable pinned buffers and waits on one stream event instead of issuing four
+  device-backed `to_numpy()` operations. For `retail-live`,
+  `IGNIS_GREEDY=1` coherently selects deterministic request sampling and MAX's
+  greedy verifier, avoiding the residual path's `K x batch x vocabulary`
+  draft-logit retention; stochastic generation keeps distribution-preserving
+  residual rejection. The historical
+  pre-change H100 result was 141.6 tok/s versus a 165.7 tok/s default baseline,
+  but that comparison also gave plain decoding ten steps per pipeline call
+  while speculative decoding was forced to one cycle, so it did not isolate
+  “host overhead.” Re-run `scripts/bench_speculative.py`, which now reports matched
+  one-step controls, default scheduling, internal acceptance, exact greedy-token
+  equivalence, and fixed-length decode. Its residual row is explicitly a legacy
+  implementation-cost control, not a semantically matched greedy result. Set
+  `IGNIS_SPEC_PINNED_D2H=0` or pass `--legacy-d2h` to the benchmark for an A/B
+  control. Speculative mode keeps real
   `num_cached_tokens` telemetry and prefix caching, but forfeits the tiered
   disk-KV connector (incompatible connector requirements). MTP-proper
   (DeepSeek-style multi-token-prediction heads) is registered in this build only

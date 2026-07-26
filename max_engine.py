@@ -31,6 +31,7 @@ import logging
 import os
 import sys
 import threading
+from dataclasses import dataclass
 
 from max.driver import DeviceSpec
 from max.nn.kv_cache.cache_params import KVConnectorType
@@ -181,8 +182,157 @@ def _known_source_replacement(
     )
 
 
+def _copy_speculative_outputs_to_host(
+    pipeline, buffers, *, pinned_buffer_type=None
+) -> tuple[object, ...]:
+    """Copy one speculative cycle's outputs with one device synchronization.
+
+    MAX's pinned standalone pipeline calls ``Buffer.to_numpy()`` separately for
+    the rejection index, recovered token(s), bonus token, and draft tokens.  A
+    device-backed ``to_numpy()`` may synchronize the stream, serializing those
+    small transfers.  Queue every D2H copy into reusable pinned buffers first,
+    record one event after the copies, and wait once.
+
+    ``pinned_buffer_type`` is injectable so the model-free adapter test can
+    verify ordering, synchronization, and cache reuse without a GPU.
+    """
+    outputs = tuple(buffers)
+    if not outputs:
+        return ()
+
+    device = pipeline.devices[0]
+    if device.is_host or os.environ.get("IGNIS_SPEC_PINNED_D2H", "1") == "0":
+        return tuple(output.to_numpy() for output in outputs)
+
+    if pinned_buffer_type is None:
+        from max.driver import DevicePinnedBuffer
+
+        pinned_buffer_type = DevicePinnedBuffer
+
+    signature = (
+        id(device),
+        pinned_buffer_type,
+        tuple((tuple(output.shape), output.dtype) for output in outputs),
+    )
+    cache = getattr(pipeline, "_ignis_speculative_d2h_cache", None)
+    if cache is None or cache[0] != signature:
+        host_outputs = tuple(
+            pinned_buffer_type(
+                shape=output.shape,
+                dtype=output.dtype,
+                device=device,
+            )
+            for output in outputs
+        )
+        pipeline._ignis_speculative_d2h_cache = (signature, host_outputs)
+    else:
+        host_outputs = cache[1]
+
+    # All copies use the default stream. Recording after all of them gives one
+    # precise completion point, matching MAX's optimized overlap pipeline.
+    for host_output, device_output in zip(host_outputs, outputs, strict=True):
+        host_output.inplace_copy_from(device_output)
+    copy_event = device.default_stream.record_event()
+    copy_event.synchronize()
+    return tuple(host_output.to_numpy() for host_output in host_outputs)
+
+
+@dataclass(frozen=True)
+class _SpeculativeHostOutputs:
+    first_rejected_tokens: object
+    recovered_tokens: object
+    bonus_tokens: object | None
+    draft_tokens: object
+
+
+def _copy_speculative_cycle_outputs_to_host(
+    pipeline,
+    *,
+    first_rejected_tokens,
+    recovered_tokens,
+    bonus_tokens,
+    draft_tokens,
+    pinned_buffer_type=None,
+) -> _SpeculativeHostOutputs:
+    """Copy and name a cycle's outputs without relying on positional callers."""
+    device_outputs = [
+        first_rejected_tokens,
+        recovered_tokens,
+        draft_tokens,
+    ]
+    if bonus_tokens is not None:
+        device_outputs.append(bonus_tokens)
+    host_outputs = _copy_speculative_outputs_to_host(
+        pipeline,
+        device_outputs,
+        pinned_buffer_type=pinned_buffer_type,
+    )
+    return _SpeculativeHostOutputs(
+        first_rejected_tokens=host_outputs[0],
+        recovered_tokens=host_outputs[1],
+        draft_tokens=host_outputs[2],
+        bonus_tokens=host_outputs[3] if bonus_tokens is not None else None,
+    )
+
+
+_SPECULATIVE_D2H_OLD = """\
+    _, _, accepted_per_position = (
+        update_contexts_and_compute_metrics_standalone(
+            context_batch=context_batch,
+            first_rejected_tokens=first_rejected_tokens.to_numpy(),
+            recovered_tokens=recovered_tokens.to_numpy(),
+            bonus_tokens=(
+                bonus_tokens.to_numpy()
+                if bonus_tokens is not None
+                else None
+            ),
+            draft_tokens=draft_tokens.to_numpy(),
+            num_draft_tokens_generated=num_draft_tokens_generated,
+        )
+    )
+"""
+
+_SPECULATIVE_D2H_NEW = """\
+    _ignis_host_outputs = _ignis_copy_speculative_cycle_outputs_to_host(
+        self,
+        first_rejected_tokens=first_rejected_tokens,
+        recovered_tokens=recovered_tokens,
+        bonus_tokens=bonus_tokens,
+        draft_tokens=draft_tokens,
+    )
+    _, _, accepted_per_position = (
+        update_contexts_and_compute_metrics_standalone(
+            context_batch=context_batch,
+            first_rejected_tokens=_ignis_host_outputs.first_rejected_tokens,
+            recovered_tokens=_ignis_host_outputs.recovered_tokens,
+            bonus_tokens=_ignis_host_outputs.bonus_tokens,
+            draft_tokens=_ignis_host_outputs.draft_tokens,
+            num_draft_tokens_generated=num_draft_tokens_generated,
+        )
+    )
+"""
+
+
+def _standalone_speculative_config(
+    num_speculative_tokens: int, *, greedy_decoding: bool
+):
+    """Build a semantically matched standalone speculative configuration."""
+    if num_speculative_tokens < 1:
+        raise ValueError("num_speculative_tokens must be at least 1")
+    from max.pipelines.lib.config.speculative_config import SpeculativeConfig
+
+    return SpeculativeConfig(
+        speculative_method="standalone",
+        num_speculative_tokens=num_speculative_tokens,
+        # Residual rejection preserves stochastic sampling. For a deliberately
+        # deterministic request, greedy verification avoids retaining/copying
+        # K x batch x vocabulary logits.
+        rejection_sampling_strategy=("greedy" if greedy_decoding else "residual"),
+    )
+
+
 def _patch_speculative_support() -> None:
-    """Backport three fixes the pinned build needs for standalone speculative
+    """Backport fixes the pinned build needs for standalone speculative
     decoding (draft proposes k tokens, target verifies them in one pass). Each
     patch recognizes one known-broken and one known-fixed source shape. Any
     other source fails loudly before mutation; speculative decoding must never
@@ -198,6 +348,9 @@ def _patch_speculative_support() -> None:
     3. The multi-step increment-cache-lengths rebuild drops
        draft_attention_dispatch_metadata from KVCacheInputsPerDevice, leaving
        the next draft step one graph input short.
+    4. Standalone output processing performs four independent device-backed
+       ``to_numpy()`` calls per verification cycle. Queue reusable pinned D2H
+       copies and synchronize one stream event instead.
     """
     global _SPECULATIVE_PATCH_REPORT
     if _SPECULATIVE_PATCH_REPORT is not None:
@@ -298,7 +451,28 @@ def _patch_speculative_support() -> None:
             "unrecognized draft metadata wiring"
         )
 
-    # All three source forms are compatible and all replacement code compiled;
+    from max.pipelines.lib.speculative_decoding import standalone as spec_standalone
+
+    standalone_src = textwrap.dedent(
+        inspect.getsource(
+            spec_standalone.StandaloneSpeculativeDecodingPipeline.execute
+        )
+    )
+    standalone_fixed, standalone_status = _known_source_replacement(
+        standalone_src,
+        _SPECULATIVE_D2H_OLD,
+        _SPECULATIVE_D2H_NEW,
+        "speculative pinned D2H output copy",
+    )
+    standalone_code = None
+    if standalone_status == "patched":
+        standalone_code = compile(
+            "from __future__ import annotations\n" + standalone_fixed,
+            spec_standalone.__file__ + " (ignis patch)",
+            "exec",
+        )
+
+    # All source forms are compatible and all replacement code compiled;
     # only now mutate the imported MAX modules.
     if dt_code is not None:
         exec(dt_code, dt.__dict__)
@@ -308,11 +482,21 @@ def _patch_speculative_support() -> None:
         spec_base.SpeculativeDecodingPipelineBase.__init__ = spec_ns["__init__"]
     if icl_code is not None:
         exec(icl_code, icl.__dict__)
+    spec_standalone._ignis_copy_speculative_cycle_outputs_to_host = (
+        _copy_speculative_cycle_outputs_to_host
+    )
+    if standalone_code is not None:
+        standalone_ns = dict(spec_standalone.__dict__)
+        exec(standalone_code, standalone_ns)
+        spec_standalone.StandaloneSpeculativeDecodingPipeline.execute = (
+            standalone_ns["execute"]
+        )
 
     _SPECULATIVE_PATCH_REPORT = {
         "distributed_logits_postprocess": dt_status,
         "draft_pipeline_config": spec_status,
         "increment_cache_lengths": icl_status,
+        "pinned_d2h_outputs": standalone_status,
     }
 
 
@@ -331,8 +515,10 @@ class MaxEngine:
         use_debug_tiered_mode: bool = False,
         draft_model: str | None = None,
         num_speculative_tokens: int = 2,
+        greedy_decoding: bool = False,
     ) -> None:
         self.device = device
+        self.greedy_decoding = bool(greedy_decoding)
         self.kv_offload_requested = bool(kv_offload_dir)
         device_spec = DeviceSpec.cpu() if device == "cpu" else DeviceSpec.accelerator()
         # KV cache config. Baseline: in-process prefix reuse, reported per call as
@@ -382,12 +568,10 @@ class MaxEngine:
         if draft_model:
             # Standalone speculative decoding: the draft proposes
             # num_speculative_tokens, the target verifies them in one forward
-            # pass. The MAX 26.4 spec pipeline carries ~5.5 ms/cycle of host
-            # overhead, which makes an 8B target + 0.6B draft a net SLOWDOWN
-            # (141 vs 166 tok/s on one H100). Opt-in: benchmark your pair with
-            # scripts/bench_speculative.py before enabling.
+            # pass. The pinned MAX path needs correctness backports plus grouped
+            # pinned output copies; deterministic mode also selects the cheaper
+            # greedy verifier. Keep it opt-in and benchmark the actual pair.
             _patch_speculative_support()
-            from max.pipelines.lib.config.speculative_config import SpeculativeConfig
 
             if self.kv_offload_dir:
                 # MAX requires every model in the manifest to use the same
@@ -426,9 +610,9 @@ class MaxEngine:
                 models=ModelManifest(
                     {"main": model_config, "draft": draft_config}
                 ),
-                speculative=SpeculativeConfig(
-                    speculative_method="standalone",
-                    num_speculative_tokens=num_speculative_tokens,
+                speculative=_standalone_speculative_config(
+                    num_speculative_tokens,
+                    greedy_decoding=self.greedy_decoding,
                 ),
             )
         else:
@@ -524,7 +708,10 @@ class MaxEngine:
         # logits_processors (if any) enforce a policy at sample time — e.g. the
         # refund-gate suppressor that drives the refund tool-name tokens to -inf.
         sampling = SamplingParams(
-            max_new_tokens=max_new_tokens, logits_processors=logits_processors
+            max_new_tokens=max_new_tokens,
+            logits_processors=logits_processors,
+            top_k=1 if self.greedy_decoding else -1,
+            temperature=0.0 if self.greedy_decoding else 1.0,
         )
         if prompt_ids is not None:
             return TextGenerationRequest(
@@ -953,6 +1140,7 @@ def load(
     use_debug_tiered_mode: bool = False,
     draft_model: str | None = None,
     num_speculative_tokens: int = 2,
+    greedy_decoding: bool = False,
 ) -> MaxEngine:
     """Convenience constructor for the Mojo side."""
     return MaxEngine(
@@ -966,4 +1154,5 @@ def load(
         use_debug_tiered_mode,
         draft_model,
         num_speculative_tokens,
+        greedy_decoding,
     )
